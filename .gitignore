@@ -1,0 +1,51 @@
+# --- OS / Editor ---
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+venv/
+.venv/
+backend/venv/
+
+# --- Node / Next.js ---
+node_modules/
+.next/
+out/
+coverage/
+frontend/.next/
+frontend/node_modules/
+
+# --- Environment files ---
+.env
+.env.*
+!.env.example
+
+# --- Logs ---
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# --- Local runtime/data artifacts ---
+data/
+backend/data/
+*.sqlite3
+
+# --- Alembic / Python misc ---
+backend/alembic/__pycache__/
+backend/app/__pycache__/
