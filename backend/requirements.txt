@@ -17,7 +17,7 @@ bcrypt==4.0.1
 # Validation & Settings
 pydantic==2.10.6
 pydantic-settings==2.7.1
-pydantic[email]
+pydantic[email]==2.10.6
 
 # HTTP
 httpx==0.28.1
@@ -30,11 +30,10 @@ redis==5.2.1
 # PDF Processing
 PyMuPDF==1.25.3
 pdfplumber==0.11.4
-python-multipart==0.0.20
 
 # OCR – Phase 3
-paddlepaddle==2.6.2
-paddleocr==2.9.1
+paddlepaddle==3.3.0
+# paddleocr==2.9.1  # Temporarily disabled due to numpy<2.0 requirement
 pytesseract==0.3.13
 numpy>=1.26.0
 
@@ -42,7 +41,7 @@ numpy>=1.26.0
 surya-ocr==0.17.1
 
 # Embeddings & RAG – Phase 4
-torch==2.10.0+cpu
+torch==2.10.0
 sentence-transformers==5.2.3
 
 # Dev utilities

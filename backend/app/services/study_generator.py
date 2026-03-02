@@ -369,7 +369,7 @@ async def generate_flashcards(
                     back
                 )
                 # Strip literal \$ wrappers that LLM sometimes adds
-                for old, new in [('\\$', '$'), ('\$', '$')]:
+                for old, new in [('\\$', '$'), ('\\$', '$')]:
                     back = back.replace(old, new)
 
                 if front and back:

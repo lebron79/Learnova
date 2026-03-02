@@ -61,7 +61,7 @@ class Settings(BaseSettings):
     CONCEPT_DEDUP_THRESHOLD: float = 0.92
 
     # CORS
-    ALLOWED_ORIGINS: list[str] = ["http://localhost:3000"]
+    ALLOWED_ORIGINS: list[str] = ["http://localhost:3000", "http://localhost:3001"]
 
     class Config:
         env_file = ".env"
@@ -74,3 +74,4 @@ def get_settings() -> Settings:
 
 
 settings = get_settings()
+
