@@ -36,6 +36,8 @@ class FigureOut(BaseModel):
 
 class DocumentOut(BaseModel):
     id: uuid.UUID
+    repository_id: uuid.UUID | None
+    repository_name: str | None = None
     filename: str
     original_filename: str
     file_size: int

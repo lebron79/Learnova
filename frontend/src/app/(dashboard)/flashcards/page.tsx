@@ -1,5 +1,7 @@
 "use client";
 
+import { LearningPageHeader, learningMainClass, studyPrimaryButtonClass } from "@/components/learning-shell";
+import { cn } from "@/lib/utils";
 import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Cookies from "js-cookie";
@@ -25,7 +27,6 @@ import {
   BarChart2,
   X,
 } from "lucide-react";
-import { AnimatedBackground } from "@/components/animated-background";
 import { documentsApi, studyApi, BASE_URL } from "@/lib/api";
 import { getTranslationParams } from "@/lib/language";
 import {
@@ -234,6 +235,91 @@ function sanitizeLatex(s: string): string {
   return out;
 }
 
+/** Convert informal `{ 1 if x > 0 0 otherwise }` into KaTeX cases (matches backend). */
+function plainPiecewiseToCases(body: string): string | null {
+  const inner = body.replace(/\s*&\s*/g, " ").trim();
+  const m = inner.match(/^(.+?)\s+if\s+(.+)\s+(\S+)\s+otherwise\s*$/is);
+  if (!m) return null;
+  const [, v1, cond, v2] = m;
+  return `\\begin{cases} ${v1.trim()} & \\text{if } ${cond.trim()} \\\\ ${v2.trim()} & \\text{otherwise} \\end{cases}`;
+}
+
+function normalizePiecewiseLatex(s: string): string {
+  if (!s || !/if/i.test(s)) return s;
+
+  let out = s.replace(
+    /\\begin\{cases\}\s*([\s\S]*?)\s*\\end\{cases\}/g,
+    (full, body: string) => {
+      if (body.includes("\\\\")) return full;
+      return plainPiecewiseToCases(body) ?? full;
+    },
+  );
+
+  out = out.replace(
+    /(\b[A-Za-z_]\w*\s*\([^)]*\)\s*=\s*)\{\s*([^}]+)\s*\}/g,
+    (full, lhs: string, body: string) => {
+      const fixed = plainPiecewiseToCases(body);
+      return fixed ? `${lhs}${fixed}` : full;
+    },
+  );
+
+  return out;
+}
+
+/** Balance $ delimiters and wrap bare LaTeX (matches backend math_normalize). */
+function normalizeMathEntry(s: string): string {
+  let t = sanitizeLatex(s.trim());
+  if (!t) return t;
+  if (/^\\text\{[^{}]*\}$/.test(t)) return "";
+  t = t.replace(/^\\text\{([^{}]*)\}\s*/, "$1 ");
+  t = normalizePiecewiseLatex(t);
+  const dollars = (t.match(/\$/g) || []).length;
+  if (dollars === 0 && /\\[a-zA-Z]|\\to\b|\\mathbb|[\^_{}]=/.test(t)) {
+    return `$${t}$`;
+  }
+  if (dollars % 2 === 1) {
+    if (t.endsWith("$") && !t.startsWith("$")) t = `$${t}`;
+    else if (t.startsWith("$") && !t.endsWith("$")) t = `${t}$`;
+  }
+  return t;
+}
+
+function mathNeedsDisplayMode(latex: string): boolean {
+  return /\\begin\{(cases|array|matrix|pmatrix|bmatrix|align)\}/.test(latex);
+}
+
+/** Standalone formula block (Key Formulas) — display layout for piecewise / tall math. */
+function renderMathFormula(expr: string, key: string | number): React.ReactNode {
+  const normalized = normalizeMathEntry(expr);
+  if (!normalized.trim()) return null;
+
+  let latex = normalized;
+  if (latex.startsWith("$$") && latex.endsWith("$$")) latex = latex.slice(2, -2);
+  else if (latex.startsWith("$") && latex.endsWith("$")) latex = latex.slice(1, -1);
+  latex = sanitizeLatex(latex.trim());
+
+  const displayMode = mathNeedsDisplayMode(latex);
+  try {
+    const html = katex.renderToString(latex, {
+      throwOnError: false,
+      displayMode,
+    });
+    return (
+      <div
+        key={key}
+        className={`overflow-x-auto py-1 ${displayMode ? "flex justify-center" : "text-center"}`}
+        dangerouslySetInnerHTML={{ __html: html }}
+      />
+    );
+  } catch {
+    return (
+      <code key={key} className="text-violet-300 font-mono text-sm block text-center">
+        {latex}
+      </code>
+    );
+  }
+}
+
 // ── Math rendering helper ─────────────────────────────────────────────────────
 // Splits text on $...$ or $$...$$ tokens, sanitizes LaTeX, renders with KaTeX.
 // Returns true if a string looks like real math (has actual math LaTeX commands,
@@ -243,7 +329,7 @@ function isRealMath(s: string): boolean {
   const stripped = s.replace(/\\text\{[^}]*\}/g, "").trim();
   if (!stripped) return false;
   // Must contain a genuine math command or operator
-  return /\\(?:frac|sum|prod|int|sqrt|bar|hat|vec|dot|lim|log|sin|cos|tan|exp|binom|partial|nabla|infty|pm|mp|cdot|times|div|leq|geq|neq|approx)|[=+^_]|\d.*[+\-*/=]/.test(stripped);
+  return /\\(?:frac|sum|prod|int|sqrt|bar|hat|vec|dot|lim|log|sin|cos|tan|exp|binom|partial|nabla|mathbb|infty|pm|mp|cdot|times|div|leq|geq|neq|approx|to|begin)|[=+^_]|\d.*[+\-*/=]/.test(stripped);
 }
 
 function renderMathText(text: string): React.ReactNode[] {
@@ -262,44 +348,46 @@ function renderMathText(text: string): React.ReactNode[] {
   }
 
   // Split on $...$ (single or double dollar) and render segments
-  const parts = text.split(/(\$\$[^$]+\$\$|\$[^$]+\$)/g);
+  const parts = processed.split(/(\$\$[^$]+\$\$|\$[^$]+\$)/g);
   return parts.map((part, i) => {
     const isDisplay = part.startsWith("$$") && part.endsWith("$$") && part.length > 4;
     const isInline = !isDisplay && part.startsWith("$") && part.endsWith("$") && part.length > 2;
 
     if (isDisplay || isInline) {
       const raw = isDisplay ? part.slice(2, -2) : part.slice(1, -1);
-      const latex = sanitizeLatex(raw);
+      let latex = sanitizeLatex(raw);
+      latex = normalizePiecewiseLatex(latex);
+      const displayMode = isDisplay || mathNeedsDisplayMode(latex);
       try {
         const html = katex.renderToString(latex, {
           throwOnError: false,
-          displayMode: isDisplay,
+          displayMode,
         });
         return (
           <span
             key={i}
             dangerouslySetInnerHTML={{ __html: html }}
-            className={isDisplay ? "block text-center my-1" : "inline-block align-middle"}
+            className={displayMode ? "block text-center my-1" : "inline-block align-middle"}
           />
         );
       } catch {
         return <code key={i} className="text-violet-300 font-mono text-sm">{latex}</code>;
       }
     }
-    // For non-math text, also check if it contains corrupted LaTeX fragments
-    const cleaned = sanitizeLatex(part);
-    if (cleaned !== part && /\\[a-z]/i.test(cleaned)) {
-      // Has LaTeX commands — try rendering as math
+    // Bare LaTeX without $ delimiters (e.g. "f: \\mathbb{R}^n \\to \\mathbb{R}")
+    const cleaned = normalizePiecewiseLatex(sanitizeLatex(part));
+    if (/\\[a-zA-Z]|\\to\b|\\mathbb|[\^_{}]/.test(cleaned)) {
+      const displayMode = mathNeedsDisplayMode(cleaned);
       try {
         const html = katex.renderToString(cleaned, {
-          throwOnError: true,
-          displayMode: false,
+          throwOnError: false,
+          displayMode,
         });
         return (
           <span
             key={i}
             dangerouslySetInnerHTML={{ __html: html }}
-            className="inline-block align-middle"
+            className={displayMode ? "block text-center my-1" : "inline-block align-middle"}
           />
         );
       } catch {
@@ -387,34 +475,7 @@ function CardBackContent({ card }: { card: FlashcardOut }) {
           <div className="flex flex-col gap-1.5">
             {card.figure_data!.math_content
               .filter((expr) => isRealMath(expr))
-              .map((expr, i) => {
-                let latex = expr.trim();
-                if (latex.startsWith("$$") && latex.endsWith("$$"))
-                  latex = latex.slice(2, -2);
-                else if (latex.startsWith("$") && latex.endsWith("$"))
-                  latex = latex.slice(1, -1);
-                latex = sanitizeLatex(latex);
-                if (!latex.trim()) return null;
-                try {
-                  const html = katex.renderToString(latex, {
-                    throwOnError: false,
-                    displayMode: true,
-                  });
-                  return (
-                    <span
-                      key={i}
-                      className="block text-center"
-                      dangerouslySetInnerHTML={{ __html: html }}
-                    />
-                  );
-                } catch {
-                  return (
-                    <code key={i} className="text-violet-300 font-mono text-sm block text-center">
-                      {latex}
-                    </code>
-                  );
-                }
-              })}
+              .map((expr, i) => renderMathFormula(expr, i))}
           </div>
         </div>
       )}
@@ -710,6 +771,8 @@ export default function FlashcardsPage() {
   const [error, setError] = useState<string | null>(null);
   const [fullscreenCard, setFullscreenCard] = useState<FlashcardOut | null>(null);
 
+  const cards = data?.flashcards ?? [];
+
   useEffect(() => {
     if (!Cookies.get("access_token")) router.push("/login");
   }, [router]);
@@ -731,16 +794,27 @@ export default function FlashcardsPage() {
       if (!docId) return;
       setLoading(true);
       setError(null);
-      setCurrentIdx(0);
       try {
         const params: { difficulty?: string; language?: string } = {
           ...(getTranslationParams() ?? {}),
         };
         if (diff) params.difficulty = diff;
         const res = await studyApi.flashcards(docId, Object.keys(params).length ? params : undefined);
-        setData(res.data as FlashcardListResponse);
+        const payload = res.data as FlashcardListResponse;
+        setData(payload);
+        const list = payload.flashcards ?? [];
+        try {
+          const progRes = await studyApi.flashcardProgress(docId, diff ? { difficulty: diff } : undefined);
+          const p = progRes.data;
+          const saved = typeof p.current_index === "number" ? p.current_index : 0;
+          const idx = list.length ? Math.min(Math.max(0, saved), list.length - 1) : 0;
+          setCurrentIdx(idx);
+        } catch {
+          setCurrentIdx(0);
+        }
       } catch {
         setData(null);
+        setCurrentIdx(0);
       } finally {
         setLoading(false);
       }
@@ -754,6 +828,35 @@ export default function FlashcardsPage() {
       loadCards(selectedDocId, diffFilter);
     }
   }, [selectedDocId, diffFilter, loadCards]);
+
+  useEffect(() => {
+    if (!selectedDocId || cards.length === 0) return;
+    const difficultyKey = diffFilter || "";
+    const handle = setTimeout(() => {
+      studyApi
+        .upsertFlashcardProgress(selectedDocId, {
+          difficulty_key: difficultyKey,
+          current_index: currentIdx,
+          deck_total: cards.length,
+        })
+        .catch(() => {});
+    }, 600);
+    return () => clearTimeout(handle);
+  }, [currentIdx, selectedDocId, diffFilter, cards.length]);
+
+  async function resetDeckProgress() {
+    if (!selectedDocId || cards.length === 0) return;
+    setCurrentIdx(0);
+    try {
+      await studyApi.upsertFlashcardProgress(selectedDocId, {
+        difficulty_key: diffFilter || "",
+        current_index: 0,
+        deck_total: cards.length,
+      });
+    } catch {
+      /* ignore */
+    }
+  }
 
   async function handleGenerate() {
     if (!selectedDocId) return;
@@ -888,54 +991,47 @@ export default function FlashcardsPage() {
     }
   }
 
-  const cards = data?.flashcards ?? [];
   const selectedDoc = documents.find((d) => d.id === selectedDocId);
 
   return (
-    <div className="min-h-screen relative" style={{ background: "#0a0a18" }}>
-      <AnimatedBackground />
-      <div className="pointer-events-none fixed inset-0 z-[1] overflow-hidden">
-        <div className="absolute top-[-20%] right-[-10%] h-[600px] w-[600px] rounded-full bg-indigo-600/15 blur-[140px]" />
-        <div className="absolute bottom-[-15%] left-[-8%] h-[500px] w-[500px] rounded-full bg-violet-600/15 blur-[140px]" />
-      </div>
-      <div className="pointer-events-none fixed inset-0 z-[1]" style={{ backgroundImage: "radial-gradient(rgba(255,255,255,0.04) 1px, transparent 1px)", backgroundSize: "40px 40px" }} />
-
-      <header className="sticky top-0 z-30 border-b border-white/8 backdrop-blur-2xl" style={{ background: "rgba(10,10,24,0.7)" }}>
-        <div className="max-w-2xl mx-auto px-4 h-16 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <button onClick={() => router.push("/dashboard")} className="flex items-center gap-1.5 text-sm text-white/50 hover:text-white/90 transition-colors">
-              <ArrowLeft className="h-4 w-4" /> Dashboard
-            </button>
-            <span className="text-white/20">|</span>
-            <div className="flex items-center gap-2">
-              <div className="h-7 w-7 rounded-lg bg-gradient-to-br from-indigo-500 to-violet-600 flex items-center justify-center"><BrainCircuit className="h-4 w-4 text-white" /></div>
-              <span className="font-bold text-base text-white flex items-center gap-2"><Layers className="h-4 w-4 text-indigo-400" /> Flashcards</span>
-            </div>
-          </div>
-          {!loadingDocs && documents.length > 0 && (
-            <div className="flex items-center gap-2">
-              <BookOpen className="h-4 w-4 text-white/30" />
-              <select className="text-sm px-3 py-1.5 rounded-xl border border-white/10 text-white/70 outline-none focus:border-indigo-500/50 max-w-[200px]" style={{ background: "rgba(255,255,255,0.06)" }} value={selectedDocId} onChange={(e) => setSelectedDocId(e.target.value)}>
-                {documents.map((d) => <option key={d.id} value={d.id} style={{ background: "#0a0a18" }}>{d.original_filename.length > 35 ? d.original_filename.slice(0, 32) + "…" : d.original_filename}</option>)}
-              </select>
-            </div>
-          )}
-        </div>
-      </header>
-
-      <main className="relative z-10 max-w-2xl mx-auto px-4 py-8 space-y-6">
-        {selectedDoc && (
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div>
-              <h1 className="text-2xl font-bold text-white tracking-tight">Flashcards</h1>
-              <p className="text-white/40 text-sm mt-0.5">{selectedDoc.original_filename}</p>
-            </div>
-            <button onClick={handleGenerate} disabled={generating} className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold text-white transition-all hover:-translate-y-0.5 hover:shadow-lg hover:shadow-indigo-500/20 disabled:opacity-50" style={{ background: "linear-gradient(135deg, #6366f1, #8b5cf6)" }}>
+    <>
+    <main className={cn(learningMainClass, "space-y-6")}>
+      <LearningPageHeader
+        title="Flashcards"
+        description="Spaced recall practice generated from your course PDFs."
+        actions={
+          selectedDoc ? (
+            <button
+              onClick={handleGenerate}
+              disabled={generating}
+              className={cn(studyPrimaryButtonClass(generating))}
+            >
               {generating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
               {cards.length > 0 ? "Re-generate" : "Generate"}
             </button>
-          </div>
-        )}
+          ) : undefined
+        }
+        toolbar={
+          !loadingDocs && documents.length > 0 ? (
+            <>
+              <BookOpen className="h-4 w-4 text-slate-500 shrink-0" />
+              <select
+                className="learning-select flex-1 min-w-0 max-w-full"
+                value={selectedDocId}
+                onChange={(e) => setSelectedDocId(e.target.value)}
+                aria-label="Course document"
+              >
+                {documents.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.original_filename}
+                  </option>
+                ))}
+              </select>
+            </>
+          ) : undefined
+        }
+      />
+
 
         {cards.length > 0 && (
           <div className="flex gap-2 flex-wrap">
@@ -999,11 +1095,22 @@ export default function FlashcardsPage() {
 
         {!loading && cards.length > 0 && (
           <div className="space-y-4">
+            <div className="rounded-xl border border-indigo-500/25 px-4 py-3 text-xs text-white/50 space-y-2" style={{ background: "rgba(99,102,241,0.08)" }}>
+              <p>
+                Progress is saved automatically. Use <span className="text-white/70 font-medium">Start over</span> to reset this deck to the first card on this device account.
+              </p>
+            </div>
             <div className="flex items-center justify-between text-sm text-white/40">
               <span>{currentIdx + 1} / {cards.length}</span>
-              <button onClick={() => setCurrentIdx(0)} className="flex items-center gap-1 text-white/40 hover:text-white/70 transition-colors">
-                <RotateCcw className="h-3.5 w-3.5" /> Restart
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={resetDeckProgress}
+                  className="flex items-center gap-1 text-amber-300/90 hover:text-amber-200 transition-colors"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" /> Start over
+                </button>
+              </div>
             </div>
             <div className="h-1.5 rounded-full overflow-hidden" style={{ background: "rgba(255,255,255,0.08)" }}>
               <div className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-violet-500 transition-all" style={{ width: `${((currentIdx + 1) / cards.length) * 100}%` }} />
@@ -1041,6 +1148,6 @@ export default function FlashcardsPage() {
       {fullscreenCard && (
         <FullscreenModal card={fullscreenCard} onClose={() => setFullscreenCard(null)} />
       )}
-    </div>
+    </>
   );
 }

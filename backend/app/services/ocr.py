@@ -68,12 +68,14 @@ class _PaddleEngine:
 # ── Tesseract engine ───────────────────────────────────────────────────────────
 
 class _TesseractEngine:
-    """Wraps pytesseract. Requires Tesseract binary on PATH."""
+    """Wraps pytesseract. Requires Tesseract binary on PATH or TESSERACT_CMD."""
 
     def __init__(self) -> None:
         import pytesseract  # validate importability
-        # Trigger a real check — will raise if binary is missing
-        pytesseract.get_tesseract_version()
+        from app.services.tesseract_paths import apply_tesseract_cmd
+
+        apply_tesseract_cmd()
+        pytesseract.get_tesseract_version()  # raises if binary missing
 
     def ocr_bytes(self, image_bytes: bytes) -> str:
         import pytesseract

@@ -17,6 +17,10 @@ class ConceptOut(BaseModel):
     name: str
     description: str | None
     created_at: datetime
+    # Set when concept matched a global canonical topic (leaderboards / cross-student)
+    canonical_topic_slug: str | None = None
+    canonical_topic_title: str | None = None
+    canonical_match_score: float | None = None
 
     model_config = {"from_attributes": True}
 

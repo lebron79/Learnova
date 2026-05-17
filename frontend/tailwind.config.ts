@@ -9,7 +9,25 @@ const config: Config = {
   ],
   theme: {
     extend: {
+      fontFamily: {
+        "study-display": ["var(--font-study-display)", "Georgia", "serif"],
+        "study-sans": ["var(--font-study-sans)", "ui-sans-serif", "system-ui", "sans-serif"],
+        sans: ["var(--font-study-sans)", "ui-sans-serif", "system-ui", "sans-serif"],
+      },
       colors: {
+        study: {
+          ink: "#070b14",
+          cream: "#eef2f8",
+          "cream-muted": "#a8b8d0",
+          border: "rgba(148, 163, 184, 0.16)",
+          paper: "rgba(255, 255, 255, 0.05)",
+          surface: "rgba(12, 20, 36, 0.78)",
+          "surface-elevated": "rgba(18, 28, 48, 0.92)",
+          sage: "#5eead4",
+          "sage-dim": "rgba(94, 234, 212, 0.12)",
+          amber: "#fbbf24",
+          plum: "#c4b5fd",
+        },
         border: "hsl(var(--border))",
         input: "hsl(var(--input))",
         ring: "hsl(var(--ring))",

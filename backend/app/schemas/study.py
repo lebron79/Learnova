@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 # ── Summary ────────────────────────────────────────────────────────────────────
@@ -93,3 +93,21 @@ class QuestionListResponse(BaseModel):
     document_id: uuid.UUID
     total: int
     questions: list[QuestionOut]
+
+
+# ── Flashcard deck progress (resume / start over) ─────────────────────────────
+
+class FlashcardProgressOut(BaseModel):
+    document_id: uuid.UUID
+    difficulty_key: str
+    current_index: int
+    deck_total: int | None
+    updated_at: datetime | None = None
+
+
+class FlashcardProgressUpsert(BaseModel):
+    """Persist deck position; difficulty_key must match the flashcard list filter (\"\" for all)."""
+
+    difficulty_key: str = ""
+    current_index: int = Field(ge=0)
+    deck_total: int | None = Field(default=None, ge=0)

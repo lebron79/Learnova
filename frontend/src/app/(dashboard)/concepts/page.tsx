@@ -1,5 +1,13 @@
 "use client";
 
+import {
+  CourseDocumentSelect,
+  LearningPageHeader,
+  learningMainClass,
+  resolveInitialCourseId,
+} from "@/components/learning-shell";
+import { studyPrimaryButtonClass } from "@/components/study-shell";
+import { cn } from "@/lib/utils";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import Cookies from "js-cookie";
@@ -18,7 +26,6 @@ import {
   Unlink,
   X,
 } from "lucide-react";
-import { AnimatedBackground } from "@/components/animated-background";
 import { conceptsApi, documentsApi } from "@/lib/api";
 import { getTranslationParams } from "@/lib/language";
 import {
@@ -202,6 +209,9 @@ export default function ConceptsPage() {
       setProgress(null);
       setSearch("");
       loadConcepts(selectedDocId);
+    } else {
+      setConcepts([]);
+      setGraph(null);
     }
   }, [selectedDocId, loadConcepts]);
 
@@ -241,55 +251,50 @@ export default function ConceptsPage() {
 
   // ── Render ────────────────────────────────────────────────────────────────
   return (
-    <div className="min-h-screen relative" style={{ background: "#0a0a18" }}>
-      <AnimatedBackground />
-      <div className="pointer-events-none fixed inset-0 z-[1] overflow-hidden">
-        <div className="absolute top-[-20%] right-[-10%] h-[600px] w-[600px] rounded-full bg-indigo-600/15 blur-[140px]" />
-        <div className="absolute bottom-[-15%] left-[-8%] h-[500px] w-[500px] rounded-full bg-violet-600/15 blur-[140px]" />
-      </div>
-      <div className="pointer-events-none fixed inset-0 z-[1]" style={{ backgroundImage: "radial-gradient(rgba(255,255,255,0.04) 1px, transparent 1px)", backgroundSize: "40px 40px" }} />
-
-      <header className="sticky top-0 z-30 border-b border-white/8 backdrop-blur-2xl" style={{ background: "rgba(10,10,24,0.7)" }}>
-        <div className="max-w-6xl mx-auto px-4 h-16 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <button onClick={() => router.push("/dashboard")} className="flex items-center gap-1.5 text-sm text-white/50 hover:text-white/90 transition-colors"><ArrowLeft className="h-4 w-4" /> Dashboard</button>
-            <span className="text-white/20">|</span>
-            <div className="flex items-center gap-2">
-              <div className="h-7 w-7 rounded-lg bg-gradient-to-br from-indigo-500 to-violet-600 flex items-center justify-center"><BrainCircuit className="h-4 w-4 text-white" /></div>
-              <span className="font-bold text-base text-white flex items-center gap-2"><GitBranch className="h-4 w-4 text-indigo-400" /> Knowledge Graph</span>
-            </div>
-          </div>
-
-          {!loadingDocs && documents.length > 0 && (
-            <div className="flex items-center gap-2">
-              <BookOpen className="h-4 w-4 text-white/30" />
-              <select className="text-sm px-3 py-1.5 rounded-xl border border-white/10 text-white/70 outline-none focus:border-indigo-500/50" style={{ background: "rgba(255,255,255,0.06)" }} value={selectedDocId} onChange={(e) => setSelectedDocId(e.target.value)} disabled={extracting}>
-                {documents.map((d) => <option key={d.id} value={d.id} style={{ background: "#0a0a18" }}>{d.original_filename.length > 40 ? d.original_filename.slice(0, 37) + "…" : d.original_filename}</option>)}
-              </select>
-            </div>
-          )}
-        </div>
-      </header>
-
-      <main className="relative z-10 max-w-6xl mx-auto px-4 py-8 space-y-8">
-        {selectedDoc && (
-          <section className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div>
-              <h1 className="text-2xl font-bold text-white tracking-tight">Concepts</h1>
-              <p className="text-white/40 text-sm mt-0.5">{selectedDoc.original_filename} — {selectedDoc.page_count} page{selectedDoc.page_count !== 1 ? "s" : ""}</p>
-            </div>
-            <div className="flex gap-2">
-              {concepts.length > 0 && !extracting && (
-                <button onClick={() => loadConcepts(selectedDocId)} disabled={loadingConcepts} className="flex items-center gap-1.5 px-4 py-2 rounded-xl border border-white/10 text-sm text-white/60 hover:text-white/90 hover:border-white/20 transition-all disabled:opacity-50" style={{ background: "rgba(255,255,255,0.04)" }}>
-                  <RefreshCw className={`h-4 w-4 ${loadingConcepts ? "animate-spin" : ""}`} /> Refresh
+    <main className={cn(learningMainClass, "space-y-6")}>
+        <LearningPageHeader
+          title="Concept map"
+          description="Knowledge graph extracted from a single course PDF."
+          toolbar={
+            !loadingDocs && documents.length > 0 ? (
+              <CourseDocumentSelect
+                documents={documents}
+                value={selectedDocId}
+                onChange={setSelectedDocId}
+              />
+            ) : undefined
+          }
+          actions={
+            selectedDoc ? (
+              <div className="flex gap-2">
+                {concepts.length > 0 && !extracting && (
+                  <button
+                    onClick={() => loadConcepts(selectedDocId)}
+                    disabled={loadingConcepts}
+                    className="flex items-center gap-1.5 px-4 py-2 rounded-xl border border-study-border text-sm text-study-cream-muted hover:text-study-cream transition-all disabled:opacity-50 bg-study-surface/80"
+                  >
+                    <RefreshCw className={`h-4 w-4 ${loadingConcepts ? "animate-spin" : ""}`} /> Refresh
+                  </button>
+                )}
+                <button
+                  onClick={handleExtract}
+                  disabled={extracting || !selectedDocId}
+                  className={cn(studyPrimaryButtonClass(extracting), "inline-flex items-center gap-1.5")}
+                >
+                  {extracting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
+                  {concepts.length > 0 ? "Re-extract" : "Extract Concepts"}
                 </button>
-              )}
-              <button onClick={handleExtract} disabled={extracting || !selectedDocId} className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold text-white transition-all hover:-translate-y-0.5 hover:shadow-lg hover:shadow-indigo-500/20 disabled:opacity-50" style={{ background: "linear-gradient(135deg, #6366f1, #8b5cf6)" }}>
-                {extracting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-                {concepts.length > 0 ? "Re-extract" : "Extract Concepts"}
-              </button>
-            </div>
-          </section>
+              </div>
+            ) : undefined
+          }
+        />
+
+        {!loadingDocs && documents.length > 0 && !selectedDocId && (
+          <div className="rounded-2xl border border-study-border py-10 text-center bg-study-surface/80">
+            <BookOpen className="h-8 w-8 mx-auto text-study-cream-muted/40 mb-3" />
+            <p className="font-medium text-study-cream">Select a course</p>
+            <p className="text-sm text-study-cream-muted mt-1">Choose a PDF above to build or view the concept map.</p>
+          </div>
         )}
 
         {extracting && progress && <ExtractionProgress progress={progress} />}
@@ -319,7 +324,11 @@ export default function ConceptsPage() {
           </div>
         )}
 
-        {loadingConcepts && <div className="flex items-center gap-2 text-white/40"><Loader2 className="h-4 w-4 animate-spin" /> Loading concepts…</div>}
+        {selectedDocId && loadingConcepts && (
+          <div className="flex items-center gap-2 text-white/40">
+            <Loader2 className="h-4 w-4 animate-spin" /> Loading concepts…
+          </div>
+        )}
 
         {graph && graph.node_count > 0 && !loadingConcepts && !extracting && <GraphStats graph={graph} />}
 
@@ -380,6 +389,5 @@ export default function ConceptsPage() {
           </section>
         )}
       </main>
-    </div>
   );
 }

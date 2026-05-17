@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -47,4 +48,32 @@ async def update_me(
     db.add(current_user)
     await db.commit()
     await db.refresh(current_user)
+    return current_user
+
+
+@router.post("/bootstrap-admin", response_model=UserResponse)
+async def bootstrap_admin(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Promote current user to superuser if no superuser exists yet.
+
+    If at least one superuser already exists, only a superuser can use this endpoint.
+    """
+    superuser_count = int(
+        (await db.execute(select(func.count(User.id)).where(User.is_superuser.is_(True)))).scalar_one() or 0
+    )
+
+    if superuser_count > 0 and not current_user.is_superuser:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="An admin already exists. Only superusers can promote users.",
+        )
+
+    if not current_user.is_superuser:
+        current_user.is_superuser = True
+        db.add(current_user)
+        await db.commit()
+        await db.refresh(current_user)
+
     return current_user

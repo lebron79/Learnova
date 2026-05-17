@@ -7,7 +7,7 @@ from __future__ import annotations
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Response, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,20 +16,15 @@ from app.core.deps import get_current_active_user
 from app.database import get_db
 from app.models.user import User
 from app.models.document import Document
-from app.models.chunk import Chunk
-from app.models.figure import Figure
+from app.models.repository import Repository
 from app.schemas.document import DocumentOut, DocumentDetail, IngestionResult
-from app.services.pdf import process_pdf
-from app.services.embedding import embed_passages
+from app.services.document_ingestion import ingest_document
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
 
 # Store uploads relative to the project root /data/ directory
 _DATA_DIR = Path(__file__).resolve().parents[3] / "data"
 _DATA_DIR.mkdir(parents=True, exist_ok=True)
-
-_FIGURES_DIR = _DATA_DIR / "figures"
-_FIGURES_DIR.mkdir(parents=True, exist_ok=True)
 
 _MAX_FILE_SIZE = 50 * 1024 * 1024  # 50 MB
 
@@ -50,7 +45,9 @@ def _safe_filename(original: str) -> str:
     summary="Upload and parse a PDF document",
 )
 async def upload_pdf(
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
+    repository_id: uuid.UUID | None = Form(None),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ) -> IngestionResult:
@@ -69,6 +66,19 @@ async def upload_pdf(
             detail="File exceeds the 50 MB limit.",
         )
 
+    repo = None
+    if repository_id is not None:
+        repo = (
+            await db.execute(
+                select(Repository).where(
+                    Repository.id == repository_id,
+                    Repository.user_id == current_user.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if repo is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository not found.")
+
     # ── Persist to disk ────────────────────────────────────────────────────────
     safe_name = _safe_filename(file.filename or "upload.pdf")
     file_path = _DATA_DIR / safe_name
@@ -77,6 +87,7 @@ async def upload_pdf(
     # ── Create Document row (status = processing) ──────────────────────────────
     doc = Document(
         user_id=current_user.id,
+        repository_id=repository_id,
         filename=safe_name,
         original_filename=file.filename or "upload.pdf",
         file_path=str(file_path),
@@ -84,100 +95,24 @@ async def upload_pdf(
         status="processing",
     )
     db.add(doc)
-    await db.flush()  # get doc.id without committing
-
-    # ── Extract & chunk (OCR + figures) ───────────────────────────────────────
-    try:
-        result = process_pdf(file_path)
-
-        doc.page_count = len(result.pages)
-        doc.status = "ready"
-
-        # persist chunks
-        chunk_rows = [
-            Chunk(
-                document_id=doc.id,
-                chunk_index=tc.chunk_index,
-                content=tc.content,
-                page_start=tc.page_start,
-                page_end=tc.page_end,
-                token_count=tc.token_count,
-                heading=tc.heading,
-                chunk_type=tc.chunk_type,
-            )
-            for tc in result.chunks
-        ]
-        db.add_all(chunk_rows)
-
-        # ── Embed all chunks (Phase 4) ─────────────────────────────────────────
-        contents = [c.content for c in chunk_rows]
-        try:
-            vectors = await embed_passages(contents)
-            for chunk, vec in zip(chunk_rows, vectors):
-                chunk.embedding = vec
-            embedded_count = len(vectors)
-        except Exception as emb_exc:  # noqa: BLE001
-            import logging
-            logging.getLogger(__name__).warning(
-                "Embedding failed (search will be unavailable for this doc): %s", emb_exc
-            )
-            embedded_count = 0
-
-        # save figure images + persist Figure rows
-        doc_figures_dir = _FIGURES_DIR / str(doc.id)
-        doc_figures_dir.mkdir(parents=True, exist_ok=True)
-
-        figure_rows = []
-        for fig in result.figures:
-            img_filename = f"{fig.figure_index}.{fig.ext}"
-            img_path = doc_figures_dir / img_filename
-            try:
-                img_path.write_bytes(fig.image_bytes)
-                fig.image_path = str(img_path)
-            except OSError:
-                fig.image_path = ""
-            figure_rows.append(
-                Figure(
-                    document_id=doc.id,
-                    page_number=fig.page_number,
-                    figure_index=fig.figure_index,
-                    image_path=fig.image_path,
-                    width=fig.width,
-                    height=fig.height,
-                    ocr_text=fig.ocr_text or None,
-                )
-            )
-        db.add_all(figure_rows)
-
-    except Exception as exc:  # noqa: BLE001
-        doc.status = "error"
-        doc.error_message = str(exc)
-        await db.commit()
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"PDF processing failed: {exc}",
-        ) from exc
-
     await db.commit()
     await db.refresh(doc)
+    if repo is not None:
+        doc.repository = repo
 
-    parts = [f"'{doc.original_filename}'"]
-    parts.append(f"{len(chunk_rows)} chunks across {doc.page_count} pages")
-    if result.ocr_page_count:
-        parts.append(f"{result.ocr_page_count} OCR page(s)")
-    if result.figure_count:
-        parts.append(f"{result.figure_count} figure(s) extracted")
-    if embedded_count:
-        parts.append(f"{embedded_count} chunks embedded")
+    background_tasks.add_task(ingest_document, doc.id)
 
     return IngestionResult(
         document=DocumentOut.model_validate(doc),
-        chunk_count=len(chunk_rows),
-        page_count=doc.page_count,
-        ocr_page_count=result.ocr_page_count,
-        figure_count=result.figure_count,
-        embedded_count=embedded_count,
-        message="Successfully ingested " + " — ".join(parts) + ".",
+        chunk_count=0,
+        page_count=0,
+        ocr_page_count=0,
+        figure_count=0,
+        embedded_count=0,
+        message=(
+            f"Upload received for '{doc.original_filename}'. "
+            "Processing started in background; status will update automatically."
+        ),
     )
 
 
@@ -192,6 +127,7 @@ async def list_documents(
 ) -> list[DocumentOut]:
     result = await db.execute(
         select(Document)
+        .options(selectinload(Document.repository))
         .where(Document.user_id == current_user.id)
         .order_by(Document.created_at.desc())
     )
@@ -212,12 +148,53 @@ async def get_document(
     result = await db.execute(
         select(Document)
         .where(Document.id == document_id, Document.user_id == current_user.id)
-        .options(selectinload(Document.chunks))
+        .options(selectinload(Document.chunks), selectinload(Document.repository))
     )
     doc = result.scalar_one_or_none()
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
     return DocumentDetail.model_validate(doc)
+
+
+@router.patch(
+    "/{document_id}/repository",
+    response_model=DocumentOut,
+    summary="Move a document to a repository",
+)
+async def move_document_repository(
+    document_id: uuid.UUID,
+    repository_id: uuid.UUID | None = Form(None),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+) -> DocumentOut:
+    doc = (
+        await db.execute(
+            select(Document).where(Document.id == document_id, Document.user_id == current_user.id)
+        )
+    ).scalar_one_or_none()
+    if doc is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
+
+    if repository_id is not None:
+        repo = (
+            await db.execute(
+                select(Repository).where(
+                    Repository.id == repository_id,
+                    Repository.user_id == current_user.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if repo is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository not found.")
+
+    doc.repository_id = repository_id
+    if repository_id is None:
+        doc.repository = None
+    else:
+        doc.repository = repo
+    await db.commit()
+    await db.refresh(doc)
+    return DocumentOut.model_validate(doc)
 
 
 @router.delete(

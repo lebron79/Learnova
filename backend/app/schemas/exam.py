@@ -20,6 +20,10 @@ class ExamQuestionOut(BaseModel):
     question_type: Literal["mcq", "short_answer"]
     options: dict[str, str] | None   # MCQ only; None for short_answer
     difficulty: str
+    concept_id: uuid.UUID | None = None
+    concept_name: str | None = None
+    source_document_id: uuid.UUID | None = None
+    source_document_name: str | None = None
     # answer / explanation intentionally excluded
 
     model_config = {"from_attributes": True}
@@ -37,15 +41,15 @@ class ExamQuestionReview(ExamQuestionOut):
 class QuestionGradingResult(BaseModel):
     """Per-question grading outcome returned inside AttemptResult."""
     correct: bool
-    score: int
-    max_score: int = 1
+    score: float
+    max_score: float = 1.0
     grading_method: Literal["exact_match", "embedding", "llm_judge"]
     similarity: float | None = None   # cosine sim for short_answer; None for MCQ
 
 
 class ConceptScore(BaseModel):
     """Aggregate score for one concept."""
-    score: int
+    score: float
     total: int
     percentage: float
 
@@ -53,7 +57,9 @@ class ConceptScore(BaseModel):
 # ── Exam ──────────────────────────────────────────────────────────────────────
 
 class ExamCreate(BaseModel):
-    document_id: uuid.UUID
+    document_id: uuid.UUID | None = None
+    document_ids: list[uuid.UUID] | None = None
+    repository_id: uuid.UUID | None = None
     title: str = Field(..., min_length=1, max_length=500)
     description: str | None = None
     total_questions: int = Field(default=10, ge=1, le=100)
@@ -64,6 +70,10 @@ class ExamCreate(BaseModel):
     hard_fraction: float = Field(default=0.33, ge=0.0, le=1.0)
     # optional filter: restrict to specific concepts
     concept_ids: list[uuid.UUID] | None = None
+    # when concept_ids is set: fraction of slots filled from other concepts (hard-biased)
+    trick_question_fraction: float = Field(default=0.0, ge=0.0, le=0.5)
+    # skip these question IDs (e.g. questions from the attempt just completed)
+    exclude_question_ids: list[uuid.UUID] | None = None
 
 
 class ExamOut(BaseModel):
@@ -110,7 +120,7 @@ class AttemptOut(BaseModel):
     exam_id: uuid.UUID
     user_id: uuid.UUID
     status: str
-    score: int | None
+    score: float | None
     total: int | None
     started_at: datetime
     submitted_at: datetime | None
@@ -135,7 +145,7 @@ class AttemptHistoryItem(BaseModel):
     exam_id: uuid.UUID
     user_id: uuid.UUID
     status: str
-    score: int | None
+    score: float | None
     total: int | None
     started_at: datetime
     submitted_at: datetime | None
@@ -158,3 +168,32 @@ class AttemptHistoryResponse(BaseModel):
 class ExamGenerateResponse(BaseModel):
     exam: ExamDetail
     message: str
+
+
+# ── Gap Analysis (post-grading feedback) ──────────────────────────────────────
+
+class QuestionGapItem(BaseModel):
+    """Per-question gap breakdown for one missed/partial short-answer."""
+    question_id: str
+    stem: str
+    student_answer: str
+    expected_answer: str
+    similarity: float | None
+    score: float
+    covered_keywords: list[str]
+    missing_keywords: list[str]
+    gap_explanation: str
+
+
+class ConceptGapAnalysis(BaseModel):
+    """All missed short-answer questions grouped under one concept."""
+    concept_id: str
+    concept_name: str | None
+    percentage: float
+    questions: list[QuestionGapItem]
+
+
+class GapAnalysisResponse(BaseModel):
+    attempt_id: str
+    weak_concepts: list[ConceptGapAnalysis]   # sorted worst-first
+    total_short_answer_missed: int

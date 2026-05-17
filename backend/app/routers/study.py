@@ -12,7 +12,6 @@ Endpoints
 
 from __future__ import annotations
 
-import re
 import uuid
 import logging
 
@@ -27,17 +26,21 @@ from app.models.chunk import Chunk
 from app.models.concept import Concept, ConceptChunk, ConceptEdge
 from app.models.document import Document
 from app.models.figure import Figure
-from app.models.study import Flashcard, Question, Summary
+from app.models.study import Flashcard, FlashcardDeckProgress, Question, Summary
 from app.models.user import User
 from app.schemas.study import (
     FlashcardListResponse,
     FlashcardOut,
+    FlashcardProgressOut,
+    FlashcardProgressUpsert,
     GenerationResponse,
     QuestionListResponse,
     QuestionOut,
     SummaryListResponse,
     SummaryOut,
 )
+from app.services.llm_usage import LLMAuditContext
+from app.services.figure_linking import FigureLinkingResult, build_concept_figure_maps
 from app.services.study_generator import (
     generate_flashcards,
     generate_questions,
@@ -249,14 +252,9 @@ async def generate_study_materials(
             if c.name not in evidence_map:
                 evidence_map[c.name] = c.description or ""
 
-    # ── Build figure OCR map + figure ID map ──────────────────────────────────
-    # Maps concept.name → OCR text (for LLM context) and figure UUIDs (for rendering)
-    # Two-signal matching:
-    #   Signal A (page proximity)  — figure is on a page touched by a concept chunk
-    #   Signal B (text relevance)  — word overlap between concept keywords and figure OCR
-    # We score each (concept, figure) pair and keep the top matches.
     figure_ocr_map: dict[str, str] = {}
     figure_id_map: dict[str, list[str]] = {}
+    figure_link: FigureLinkingResult | None = None
     figures = list(
         (
             await db.execute(
@@ -267,128 +265,43 @@ async def generate_study_materials(
         ).scalars().all()
     )
     if figures and concepts:
-        # Build a page → list[(figure_id, ocr_text, width, height)] lookup
-        page_to_figs: dict[int, list[tuple[str, str, int, int]]] = {}
-        for fig in figures:
-            ocr = (fig.ocr_text or "").strip()
-            # Skip figures with essentially no OCR content (likely decorative)
-            if len(ocr) < 10:
-                ocr = ""
-            page_to_figs.setdefault(fig.page_number, []).append(
-                (str(fig.id), ocr, fig.width or 0, fig.height or 0)
-            )
-
-        # chunk_id → chunk page range
-        chunk_page_stmt = select(Chunk).where(Chunk.document_id == document_id)
-        all_chunks = {c.id: c for c in (await db.execute(chunk_page_stmt)).scalars().all()}
-
-        # For each concept, find pages covered by its chunks
-        concept_chunks_stmt = (
-            select(ConceptChunk)
-            .where(ConceptChunk.concept_id.in_([c.id for c in concepts]))
-        )
+        all_chunks = {
+            c.id: c
+            for c in (await db.execute(select(Chunk).where(Chunk.document_id == document_id))).scalars().all()
+        }
         concept_chunk_links = list(
-            (await db.execute(concept_chunks_stmt)).scalars().all()
+            (
+                await db.execute(
+                    select(ConceptChunk).where(ConceptChunk.concept_id.in_([c.id for c in concepts]))
+                )
+            ).scalars().all()
         )
-
-        concept_id_to_name = {c.id: c.name for c in concepts}
-        concept_id_to_obj = {c.id: c for c in concepts}
-
-        # Build concept → candidate figures with relevance score
-        # score = page_proximity (1.0) + text_relevance (0.0–2.0)
-        concept_fig_scores: dict[str, dict[str, float]] = {}   # cname → {fid: score}
-
-        def _keyword_set(text: str) -> set[str]:
-            """Lower-cased words ≥ 3 chars from text, stop-words excluded."""
-            _stop = {"the", "and", "for", "with", "that", "this", "from",
-                     "are", "was", "has", "have", "its", "not", "but"}
-            return {
-                w for w in re.sub(r"[^a-z0-9 ]", " ", text.lower()).split()
-                if len(w) >= 3 and w not in _stop
-            }
-
-        for lk in concept_chunk_links:
-            chunk = all_chunks.get(lk.chunk_id)
-            if not chunk:
-                continue
-            cname = concept_id_to_name.get(lk.concept_id, "")
-            if not cname:
-                continue
-            concept_obj = concept_id_to_obj.get(lk.concept_id)
-            concept_keywords = _keyword_set(
-                cname + " " + (concept_obj.description or "") + " " + (lk.evidence or "")
-            )
-
-            for page in range(chunk.page_start, chunk.page_end + 1):
-                for fid, ocr_text, fw, fh in page_to_figs.get(page, []):
-                    # Base score: page proximity
-                    score = 1.0
-
-                    # Bonus: figure size (larger = more likely a real figure)
-                    if fw * fh > 200 * 200:
-                        score += 0.3
-
-                    # Bonus: text relevance via keyword overlap
-                    if ocr_text and concept_keywords:
-                        fig_words = _keyword_set(ocr_text)
-                        if fig_words:
-                            overlap = len(concept_keywords & fig_words)
-                            score += min(2.0, overlap * 0.4)
-
-                    scores = concept_fig_scores.setdefault(cname, {})
-                    if fid not in scores or scores[fid] < score:
-                        scores[fid] = score
-
-        # For each concept: sort candidates by score, take top 1, build maps
-        # Each figure can only be assigned to ONE concept (the best match) to
-        # prevent the same figure appearing on every flashcard.
-        assigned_figs: set[str] = set()
-        # Sort concepts by their best score descending so high-confidence
-        # concept-figure pairs get first pick.
-        concept_order = sorted(
-            concept_fig_scores.items(),
-            key=lambda x: max(x[1].values()) if x[1] else 0,
-            reverse=True,
+        figure_link = build_concept_figure_maps(
+            concepts, figures, concept_chunk_links, all_chunks
         )
-        for cname, scores in concept_order:
-            # Require text relevance (>1.3), not just page proximity (1.0)
-            MIN_SCORE = 1.4
-            ranked = sorted(
-                [(fid, s) for fid, s in scores.items()
-                 if s >= MIN_SCORE and fid not in assigned_figs],
-                key=lambda x: x[1],
-                reverse=True,
-            )[:1]          # max 1 figure per concept
-
-            if not ranked:
-                continue
-
-            fids = [fid for fid, _ in ranked]
-            figure_id_map[cname] = fids
-            assigned_figs.update(fids)
-
-        # Build per-fid OCR lookup once
-        fid_to_ocr_full: dict[str, str] = {}
-        for fig_list in page_to_figs.values():
-            for fid, ocr_text, *_ in fig_list:
-                fid_to_ocr_full[fid] = ocr_text
-
-        for cname, fids in figure_id_map.items():
-            ocr_snippets = [fid_to_ocr_full.get(fid, "") for fid in fids if fid_to_ocr_full.get(fid)]
-            if ocr_snippets:
-                figure_ocr_map[cname] = " | ".join(ocr_snippets)
+        figure_ocr_map = figure_link.figure_ocr_map
+        figure_id_map = figure_link.figure_id_map
 
     # ── Generate FIRST (before deleting old data) ────────────────────────────
     # This way, if generation fails or times out the user keeps their old data.
     model_name = llm_model_name(settings)
 
-    gen_summaries = await generate_summaries(chunks, settings)
+    audit = LLMAuditContext(db=db, user_id=current_user.id, document_id=document_id)
+
+    gen_summaries = await generate_summaries(chunks, settings, audit=audit)
     gen_flashcards = (
-        await generate_flashcards(concepts, evidence_map, settings, figure_ocr_map, figure_id_map)
+        await generate_flashcards(
+            concepts,
+            evidence_map,
+            settings,
+            figure_ocr_map,
+            figure_id_map,
+            audit=audit,
+        )
         if concepts else []
     )
     gen_questions = (
-        await generate_questions(concepts, evidence_map, settings)
+        await generate_questions(concepts, evidence_map, settings, audit=audit)
         if concepts else []
     )
 
@@ -465,6 +378,21 @@ async def generate_study_materials(
         message += " No concepts were found/extracted, so flashcards and questions were skipped."
     elif not had_existing_concepts:
         message += " Concepts were auto-extracted during generation."
+    if figure_link and figures:
+        cards_with_figs = sum(1 for gf in gen_flashcards if gf.figure_ids)
+        unique_fig_ids = {
+            fid for gf in gen_flashcards for fid in (gf.figure_ids or [])
+        }
+        message += (
+            f" Figures: {len(figures)} extracted; {figure_link.figures_assigned} assigned to"
+            f" {figure_link.concepts_linked} concept(s); {len(unique_fig_ids)} distinct image(s) on"
+            f" {cards_with_figs} flashcard(s)."
+        )
+        if figure_link.figures_unassigned:
+            message += (
+                f" {figure_link.figures_unassigned} figure(s) had no concept match and are"
+                " not shown on flashcards."
+            )
 
     return GenerationResponse(
         document_id=document_id,
@@ -546,9 +474,9 @@ async def regenerate_flashcards_only(
         if c.name not in evidence_map:
             evidence_map[c.name] = c.description or ""
 
-    # ── Figure maps (same logic as full generation) ────────────────────────────
     figure_ocr_map: dict[str, str] = {}
     figure_id_map: dict[str, list[str]] = {}
+    figure_link: FigureLinkingResult | None = None
     figures = list(
         (
             await db.execute(
@@ -558,87 +486,34 @@ async def regenerate_flashcards_only(
             )
         ).scalars().all()
     )
-    if figures:
-        page_to_figs: dict[int, list[tuple[str, str, int, int]]] = {}
-        for fig in figures:
-            ocr = (fig.ocr_text or "").strip()
-            if len(ocr) < 10:
-                ocr = ""
-            page_to_figs.setdefault(fig.page_number, []).append(
-                (str(fig.id), ocr, fig.width or 0, fig.height or 0)
-            )
-
-        chunk_page_stmt = select(Chunk).where(Chunk.document_id == document_id)
-        all_chunks_map = {c.id: c for c in (await db.execute(chunk_page_stmt)).scalars().all()}
-
-        concept_chunks_stmt = (
-            select(ConceptChunk).where(ConceptChunk.concept_id.in_(concept_ids))
+    if figures and concepts:
+        all_chunks_map = {
+            c.id: c
+            for c in (await db.execute(select(Chunk).where(Chunk.document_id == document_id))).scalars().all()
+        }
+        concept_chunk_links = list(
+            (
+                await db.execute(
+                    select(ConceptChunk).where(ConceptChunk.concept_id.in_(concept_ids))
+                )
+            ).scalars().all()
         )
-        concept_chunk_links = list((await db.execute(concept_chunks_stmt)).scalars().all())
-
-        concept_id_to_name = {c.id: c.name for c in concepts}
-        concept_id_to_obj = {c.id: c for c in concepts}
-        concept_fig_scores: dict[str, dict[str, float]] = {}
-
-        def _kw(text: str) -> set[str]:
-            _stop = {"the", "and", "for", "with", "that", "this", "from",
-                     "are", "was", "has", "have", "its", "not", "but"}
-            return {w for w in re.sub(r"[^a-z0-9 ]", " ", text.lower()).split()
-                    if len(w) >= 3 and w not in _stop}
-
-        for lk in concept_chunk_links:
-            chunk = all_chunks_map.get(lk.chunk_id)
-            if not chunk:
-                continue
-            cname = concept_id_to_name.get(lk.concept_id, "")
-            if not cname:
-                continue
-            concept_obj = concept_id_to_obj.get(lk.concept_id)
-            kws = _kw(cname + " " + (concept_obj.description or "") + " " + (lk.evidence or ""))
-            for page in range(chunk.page_start, chunk.page_end + 1):
-                for fid, ocr_text, fw, fh in page_to_figs.get(page, []):
-                    score = 1.0
-                    if fw * fh > 200 * 200:
-                        score += 0.3
-                    if ocr_text and kws:
-                        fig_words = _kw(ocr_text)
-                        if fig_words:
-                            score += min(2.0, len(kws & fig_words) * 0.4)
-                    scores = concept_fig_scores.setdefault(cname, {})
-                    if fid not in scores or scores[fid] < score:
-                        scores[fid] = score
-
-        fid_to_ocr: dict[str, str] = {}
-        for fig_list in page_to_figs.values():
-            for fid, ocr_text, *_ in fig_list:
-                fid_to_ocr[fid] = ocr_text
-
-        # Each figure can only go to ONE concept (best match)
-        assigned_figs2: set[str] = set()
-        concept_order2 = sorted(
-            concept_fig_scores.items(),
-            key=lambda x: max(x[1].values()) if x[1] else 0,
-            reverse=True,
+        figure_link = build_concept_figure_maps(
+            concepts, figures, concept_chunk_links, all_chunks_map
         )
-        for cname, scores in concept_order2:
-            ranked = sorted(
-                [(fid, s) for fid, s in scores.items()
-                 if s >= 1.4 and fid not in assigned_figs2],
-                key=lambda x: x[1], reverse=True,
-            )[:1]
-            if not ranked:
-                continue
-            fids2 = [fid for fid, _ in ranked]
-            figure_id_map[cname] = fids2
-            assigned_figs2.update(fids2)
-            ocr_snippets = [fid_to_ocr.get(fid, "") for fid in fids2 if fid_to_ocr.get(fid)]
-            if ocr_snippets:
-                figure_ocr_map[cname] = " | ".join(ocr_snippets)
+        figure_ocr_map = figure_link.figure_ocr_map
+        figure_id_map = figure_link.figure_id_map
 
     # ── Generate flashcards FIRST (keep old data until success) ──────────────
     model_name = llm_model_name(settings)
+    audit = LLMAuditContext(db=db, user_id=current_user.id, document_id=document_id)
     gen_flashcards = await generate_flashcards(
-        concepts, evidence_map, settings, figure_ocr_map, figure_id_map
+        concepts,
+        evidence_map,
+        settings,
+        figure_ocr_map,
+        figure_id_map,
+        audit=audit,
     )
 
     # ── Only NOW wipe old flashcards ───────────────────────────────────────────
@@ -666,6 +541,25 @@ async def regenerate_flashcards_only(
 
     await db.commit()
     total_f = len(gen_flashcards)
+    cards_with_figs = sum(1 for gf in gen_flashcards if gf.figure_ids)
+
+    message = (
+        f"Re-generated {total_f} flashcard(s) using {model_name}."
+        if model_name != "none"
+        else "No LLM configured. Set OPENAI_API_KEY or OLLAMA_BASE_URL in .env to generate content."
+    )
+    if figure_link and figures:
+        unique_fig_ids = {fid for gf in gen_flashcards for fid in (gf.figure_ids or [])}
+        message += (
+            f" Figures: {len(figures)} extracted; {figure_link.figures_assigned} assigned to"
+            f" {figure_link.concepts_linked} concept(s); {len(unique_fig_ids)} distinct image(s) on"
+            f" {cards_with_figs} flashcard(s)."
+        )
+        if figure_link.figures_unassigned:
+            message += (
+                f" {figure_link.figures_unassigned} figure(s) had no concept match and are"
+                " not shown on flashcards."
+            )
 
     return GenerationResponse(
         document_id=document_id,
@@ -673,11 +567,7 @@ async def regenerate_flashcards_only(
         flashcards_created=total_f,
         questions_created=0,
         model_used=model_name,
-        message=(
-            f"Re-generated {total_f} flashcard(s) using {model_name}."
-            if model_name != "none"
-            else "No LLM configured. Set OPENAI_API_KEY or OLLAMA_BASE_URL in .env to generate content."
-        ),
+        message=message,
     )
 
 
@@ -739,6 +629,106 @@ async def list_flashcards(
         document_id=document_id,
         total=len(rows),
         flashcards=[FlashcardOut.model_validate(r) for r in rows],
+    )
+
+
+def _deck_difficulty_key(difficulty: str | None) -> str:
+    return (difficulty or "").strip().lower()
+
+
+# ── GET /study/flashcards/progress/{document_id} ──────────────────────────────
+
+@router.get(
+    "/flashcards/progress/{document_id}",
+    response_model=FlashcardProgressOut,
+    summary="Get saved flashcard deck position for resume",
+)
+async def get_flashcard_deck_progress(
+    document_id: uuid.UUID,
+    difficulty: str | None = Query(None, description="Same filter as list flashcards: easy | medium | hard"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+) -> FlashcardProgressOut:
+    await _owned_doc(document_id, current_user, db)
+    key = _deck_difficulty_key(difficulty)
+    row = (
+        (
+            await db.execute(
+                select(FlashcardDeckProgress).where(
+                    FlashcardDeckProgress.user_id == current_user.id,
+                    FlashcardDeckProgress.document_id == document_id,
+                    FlashcardDeckProgress.difficulty_key == key,
+                )
+            )
+        )
+        .scalars()
+        .one_or_none()
+    )
+    if row is None:
+        return FlashcardProgressOut(
+            document_id=document_id,
+            difficulty_key=key,
+            current_index=0,
+            deck_total=None,
+            updated_at=None,
+        )
+    return FlashcardProgressOut(
+        document_id=document_id,
+        difficulty_key=row.difficulty_key,
+        current_index=row.current_index,
+        deck_total=row.deck_total,
+        updated_at=row.updated_at,
+    )
+
+
+# ── PUT /study/flashcards/progress/{document_id} ──────────────────────────────
+
+@router.put(
+    "/flashcards/progress/{document_id}",
+    response_model=FlashcardProgressOut,
+    summary="Save flashcard deck position (or reset to 0 to start over)",
+)
+async def upsert_flashcard_deck_progress(
+    document_id: uuid.UUID,
+    body: FlashcardProgressUpsert,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+) -> FlashcardProgressOut:
+    await _owned_doc(document_id, current_user, db)
+    key = _deck_difficulty_key(body.difficulty_key)
+    row = (
+        (
+            await db.execute(
+                select(FlashcardDeckProgress).where(
+                    FlashcardDeckProgress.user_id == current_user.id,
+                    FlashcardDeckProgress.document_id == document_id,
+                    FlashcardDeckProgress.difficulty_key == key,
+                )
+            )
+        )
+        .scalars()
+        .one_or_none()
+    )
+    if row is None:
+        row = FlashcardDeckProgress(
+            user_id=current_user.id,
+            document_id=document_id,
+            difficulty_key=key,
+            current_index=body.current_index,
+            deck_total=body.deck_total,
+        )
+        db.add(row)
+    else:
+        row.current_index = body.current_index
+        row.deck_total = body.deck_total
+    await db.commit()
+    await db.refresh(row)
+    return FlashcardProgressOut(
+        document_id=document_id,
+        difficulty_key=row.difficulty_key,
+        current_index=row.current_index,
+        deck_total=row.deck_total,
+        updated_at=row.updated_at,
     )
 
 

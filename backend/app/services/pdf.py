@@ -1,39 +1,76 @@
-"""
-PDF extraction + chunking service — Phase 3.
-
-Pipeline
-────────
-1. Text extraction  : PyMuPDF → pdfplumber fallback (Phase 2)
-2. Scanned detection: pages with < SCANNED_THRESHOLD chars trigger page-render → OCR
-3. Figure extraction:
-     Approach 1 — embedded raster images (bitmaps stored inside the PDF)
-     Approach 2 — page-render crop (catches vector-drawn graphs/curves)
-4. Chunking         : rule-based (headings + 500-token budget), preserves chunk_type
-
-Chunk types
-───────────
-  "text"   — native PDF text layer
-  "ocr"    — scanned / text-poor page, converted via OCR
-  "figure" — extracted figure (bitmap or page-render crop), OCR'd
-"""
+# =============================================================================
+#  pdf.py — PDF extraction, OCR, figure detection, and chunking (Phase 3)
+#
+#  WHAT IT DOES:
+#  This is the core document processing service. Given a PDF file path,
+#  it returns a ProcessedPDF object containing all text chunks and figures.
+#
+#  PIPELINE (called by process_pdf()):
+#  1. TEXT EXTRACTION:
+#       Primary: PyMuPDF (fitz) — fast, accurate for digital PDFs
+#       Fallback: pdfplumber   — used if PyMuPDF returns 0 text (encrypted/unusual)
+#
+#  2. SCANNED PAGE DETECTION:
+#       If a page has fewer than SCANNED_THRESHOLD (150) printable characters,
+#       it's likely a scanned image. The page is rendered at 2x resolution
+#       and passed to OCR (Tesseract or EasyOCR via ocr.py).
+#
+#  3. FIGURE EXTRACTION:
+#       Strategy A (Surya deep learning model):
+#         - Renders each page at 200 DPI as a PIL Image
+#         - Surya's LayoutPredictor identifies regions: Figure, Table, Picture
+#         - Regions above confidence threshold (0.45) are cropped and OCR'd
+#       Strategy B (bitmap fallback):
+#         - Extracts xref-embedded raster images directly from the PDF binary
+#         - Used when Surya is unavailable or finds fewer than 2 figures
+#       Merging: if both strategies run, results are deduplicated by (page, size)
+#
+#  4. CHUNKING:
+#       Text and OCR pages → _build_text_chunks():
+#         - Splits on heading lines (Chapter X, # Header, ALL-CAPS, 1.2.3 format)
+#         - Each chunk is max MAX_TOKENS (500) words
+#         - Preserves which heading section each chunk belongs to
+#       Figures → _build_figure_chunks():
+#         - One chunk per figure containing its OCR text
+#         - Skipped if OCR text is blank
+#
+#  CHUNK TYPES:
+#    "text"   — normal text from a digital PDF page
+#    "ocr"    — text recovered from a scanned/image page via OCR
+#    "figure" — text extracted from a figure/diagram region via OCR
+#
+#  CALLED FROM:
+#    backend/app/services/document_ingestion.py → ingest_document()
+# =============================================================================
 
 from __future__ import annotations
 
 import io
 import logging
+import os
 import re
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.config import settings
+
+# Surya uses tqdm; on Windows CPU ingest looks "stuck" at 0% for minutes with no server logs.
+os.environ.setdefault("TQDM_DISABLE", "1")
+
 log = logging.getLogger(__name__)
 
-MAX_TOKENS = 500           # words per text/ocr chunk
-HEADING_MAX_WORDS = 12
-SCANNED_THRESHOLD = 150    # printable chars; below → page treated as scanned
-MIN_FIGURE_PIXELS = 150    # ignore images smaller than 150×150 px (filters tiny icons/logos)
-RENDER_DPI = 200           # DPI used when rendering a page for fallback
-SURYA_MIN_CONFIDENCE = 0.45  # minimum Surya confidence to accept a region
-SURYA_FIGURE_LABELS = {"Figure", "Picture", "Table"}  # layout labels to extract
+# ── Tunable constants ─────────────────────────────────────────────────────────
+
+MAX_TOKENS = 500           # Max words per text chunk (500 ≈ one paragraph)
+HEADING_MAX_WORDS = 12     # Headings must be short — reject lines > 12 words
+SCANNED_THRESHOLD = 150    # Pages with <150 printable chars → treated as scanned → OCR
+MIN_FIGURE_PIXELS = 150    # Reject figures smaller than 150x150px (filters icons/noise)
+RENDER_DPI = 200           # DPI for rendering pages to images (higher = more detail)
+SURYA_MIN_CONFIDENCE = 0.45  # Surya confidence must be >= 45% to accept a region
+SURYA_FIGURE_LABELS = {"Figure", "Picture", "Table"}  # Which Surya labels to extract
+MAX_BLACK_PIXEL_RATIO = 0.96  # Reject images that are >96% black (black rectangles/noise)
+MIN_FIGURES_TARGET = 2        # If Surya finds <2 figures, also run bitmap fallback
 
 
 # ── Data containers ────────────────────────────────────────────────────────────
@@ -205,7 +242,60 @@ def _preprocess_for_ocr(image_bytes: bytes, min_width: int = 1200) -> bytes:
         return image_bytes
 
 
+def _is_mostly_black(image_bytes: bytes, threshold: int = 18) -> bool:
+    """
+    Heuristic filter to drop unusable crops/images that appear as black blocks.
+    Returns True if the ratio of very-dark pixels is too high.
+    """
+    try:
+        from PIL import Image
+        import io as _io
+
+        img = Image.open(_io.BytesIO(image_bytes)).convert("L")
+        pixels = img.getdata()
+        total = len(pixels)
+        if total == 0:
+            return True
+        dark = sum(1 for p in pixels if p <= threshold)
+        return (dark / total) >= MAX_BLACK_PIXEL_RATIO
+    except Exception:
+        return False
+
+
+def _normalize_image_for_storage(image_bytes: bytes) -> tuple[bytes, int, int]:
+    """
+    Normalize extracted images so transparent/alpha images don't become black blocks
+    in the UI. Returns PNG bytes + width + height.
+    """
+    from PIL import Image
+    import io as _io
+
+    img = Image.open(_io.BytesIO(image_bytes))
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        bg.alpha_composite(rgba)
+        img = bg.convert("RGB")
+    else:
+        img = img.convert("RGB")
+
+    out = _io.BytesIO()
+    img.save(out, format="PNG", optimize=False)
+    return out.getvalue(), img.width, img.height
+
+
 # ── Figure extraction ──────────────────────────────────────────────────────────
+
+def _surya_predict_with_timeout(predictor, images: list, timeout_sec: int):
+    """Run Surya layout predict in a worker thread so we can abort hung CPU runs."""
+
+    def _run():
+        return predictor(images)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(_run)
+        return future.result(timeout=timeout_sec)
+
 
 def _extract_figures_surya(
     file_path: Path,
@@ -223,23 +313,37 @@ def _extract_figures_surya(
     from PIL import Image
     from app.services.ocr import ocr_image
 
+    if not settings.SURYA_LAYOUT_ENABLED:
+        log.info("Surya layout disabled (SURYA_LAYOUT_ENABLED=false) — bitmap extraction only")
+        return []
+
     predictor = _get_surya_predictor()
     if predictor is None:
         log.warning("Surya unavailable — falling back to bitmap-only extraction")
-        return _extract_figures_bitmap_fallback(file_path, pages)
+        return []
+
+    work_pages = list(pages)
+    if settings.SURYA_MAX_PAGES > 0:
+        work_pages = work_pages[: settings.SURYA_MAX_PAGES]
+        if len(work_pages) < len(pages):
+            log.info(
+                "Surya capped to first %d page(s) (SURYA_MAX_PAGES); bitmap covers all pages",
+                len(work_pages),
+            )
 
     figures: list[FigureData] = []
     global_idx = 0
+    batch_size = max(1, settings.SURYA_BATCH_SIZE)
+    timeout_sec = max(30, settings.SURYA_PAGE_TIMEOUT_SEC)
 
     scale = RENDER_DPI / 72.0
     matrix = fitz.Matrix(scale, scale)
 
     with fitz.open(str(file_path)) as doc:
-        # Render all pages to PIL Images for batch prediction
         page_images: list[Image.Image] = []
         page_numbers: list[int] = []
 
-        for rp in pages:
+        for rp in work_pages:
             page = doc[rp.page_number - 1]
             try:
                 pix = page.get_pixmap(matrix=matrix)
@@ -252,16 +356,46 @@ def _extract_figures_surya(
         if not page_images:
             return figures
 
-        # Run Surya layout detection in batch
-        log.info("Running Surya layout detection on %d pages…", len(page_images))
-        try:
-            results = predictor(page_images)
-        except Exception as exc:
-            log.error("Surya layout prediction failed: %s", exc)
-            return _extract_figures_bitmap_fallback(file_path, pages)
+        total = len(page_images)
+        log.info(
+            "Surya layout: %d page(s), batch_size=%d, timeout=%ds per batch (CPU may be slow)",
+            total,
+            batch_size,
+            timeout_sec,
+        )
+
+        all_results: list = []
+        for start in range(0, total, batch_size):
+            end = min(start + batch_size, total)
+            batch_imgs = page_images[start:end]
+            batch_nums = page_numbers[start:end]
+            log.info(
+                "Surya layout batch %d–%d / %d (pages %s)…",
+                start + 1,
+                end,
+                total,
+                batch_nums,
+            )
+            try:
+                batch_results = _surya_predict_with_timeout(
+                    predictor, batch_imgs, timeout_sec * len(batch_imgs)
+                )
+                all_results.extend(batch_results)
+            except FuturesTimeoutError:
+                log.warning(
+                    "Surya timed out on pages %s — skipping remaining Surya pages",
+                    batch_nums,
+                )
+                break
+            except Exception as exc:
+                log.error("Surya layout prediction failed on pages %s: %s", batch_nums, exc)
+                break
+
+        if not all_results:
+            return figures
 
         # Process results
-        for page_idx, layout_result in enumerate(results):
+        for page_idx, layout_result in enumerate(all_results):
             page_num = page_numbers[page_idx]
             page_img = page_images[page_idx]
             img_w, img_h = page_img.size
@@ -297,6 +431,10 @@ def _extract_figures_surya(
                 buf = io.BytesIO()
                 cropped.save(buf, format="PNG")
                 img_bytes = buf.getvalue()
+                img_bytes, crop_w, crop_h = _normalize_image_for_storage(img_bytes)
+                if _is_mostly_black(img_bytes):
+                    log.debug("Page %d: skipping mostly-black Surya crop", page_num)
+                    continue
 
                 # OCR the cropped figure
                 processed = _preprocess_for_ocr(img_bytes)
@@ -358,7 +496,10 @@ def _extract_figures_bitmap_fallback(
                     continue
 
                 img_bytes: bytes = base_image["image"]
-                ext: str = base_image.get("ext", "png")
+                img_bytes, w, h = _normalize_image_for_storage(img_bytes)
+                ext: str = "png"
+                if _is_mostly_black(img_bytes):
+                    continue
 
                 processed = _preprocess_for_ocr(img_bytes)
                 ocr_text = ocr_image(processed)
@@ -382,10 +523,34 @@ def _extract_figures_bitmap_fallback(
 
 def _extract_figures(file_path: Path, pages: list[RawPage]) -> list[FigureData]:
     """
-    Primary figure extraction using Surya layout detection.
-    Falls back to bitmap-only extraction if Surya is unavailable.
+    Layout detection (Surya) plus embedded raster extraction (bitmap fallback).
+    Both strategies always run so vector-only PDFs still pick up embedded images
+    even when Surya returns a few low-quality regions.
     """
-    return _extract_figures_surya(file_path, pages)
+    primary = _extract_figures_surya(file_path, pages)
+    backup = _extract_figures_bitmap_fallback(file_path, pages)
+
+    if not backup:
+        log.info("Figure extraction: %d from layout/embedded (no extra bitmap hits)", len(primary))
+        return primary
+
+    merged: list[FigureData] = list(primary)
+    seen = {(f.page_number, f.width, f.height) for f in merged}
+    for fig in backup:
+        key = (fig.page_number, fig.width, fig.height)
+        if key in seen:
+            continue
+        fig.figure_index = len(merged)
+        merged.append(fig)
+        seen.add(key)
+
+    log.info(
+        "Figure extraction: %d layout + %d embedded → %d merged",
+        len(primary),
+        len(backup),
+        len(merged),
+    )
+    return merged
 
 
 # ── Heading detection ──────────────────────────────────────────────────────────

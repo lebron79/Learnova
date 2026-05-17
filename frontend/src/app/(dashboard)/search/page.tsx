@@ -1,5 +1,7 @@
 "use client";
 
+import { LearningPageHeader, learningMainClass } from "@/components/learning-shell";
+import { cn } from "@/lib/utils";
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import Cookies from "js-cookie";
@@ -13,7 +15,6 @@ import {
   AlertCircle,
   BarChart3,
 } from "lucide-react";
-import { AnimatedBackground } from "@/components/animated-background";
 import { searchApi, documentsApi } from "@/lib/api";
 import { SearchResultItem, DocumentOut } from "@/types";
 
@@ -113,40 +114,15 @@ export default function SearchPage() {
 
   // ── Render ────────────────────────────────────────────────────────────────
   return (
-    <div className="min-h-screen relative" style={{ background: "#0a0a18" }}>
-      <AnimatedBackground />
-      <div className="pointer-events-none fixed inset-0 z-[1] overflow-hidden">
-        <div className="absolute top-[-20%] right-[-10%] h-[600px] w-[600px] rounded-full bg-indigo-600/15 blur-[140px]" />
-        <div className="absolute bottom-[-15%] left-[-8%] h-[500px] w-[500px] rounded-full bg-violet-600/15 blur-[140px]" />
-      </div>
-      <div className="pointer-events-none fixed inset-0 z-[1]" style={{ backgroundImage: "radial-gradient(rgba(255,255,255,0.04) 1px, transparent 1px)", backgroundSize: "40px 40px" }} />
-
-      <header className="sticky top-0 z-30 border-b border-white/8 backdrop-blur-2xl" style={{ background: "rgba(10,10,24,0.7)" }}>
-        <div className="max-w-4xl mx-auto px-4 h-16 flex items-center gap-4">
-          <button onClick={() => router.push("/dashboard")} className="flex items-center gap-1.5 text-sm text-white/50 hover:text-white/90 transition-colors">
-            <ArrowLeft className="h-4 w-4" /> Dashboard
-          </button>
-          <span className="text-white/20">|</span>
-          <div className="flex items-center gap-2">
-            <div className="h-7 w-7 rounded-lg bg-gradient-to-br from-indigo-500 to-violet-600 flex items-center justify-center">
-              <BrainCircuit className="h-4 w-4 text-white" />
-            </div>
-            <span className="font-bold text-base text-white flex items-center gap-2">
-              <Search className="h-4 w-4 text-indigo-400" /> Semantic Search
-            </span>
-          </div>
-        </div>
-      </header>
-
-      <main className="relative z-10 max-w-4xl mx-auto px-4 py-8 space-y-6">
+    <main className={cn(learningMainClass, "space-y-6")}>
 
         {/* Coverage card */}
         {status && (
-          <div className="rounded-2xl border border-indigo-500/30 px-4 py-3 flex items-center gap-3" style={{ background: "rgba(99,102,241,0.08)" }}>
-            <BarChart3 className="h-5 w-5 text-indigo-400 shrink-0" />
-            <p className="text-sm text-white/60">
-              <span className="font-medium text-white/80">{status.embedded_chunks}</span> / {status.total_chunks} chunks embedded
-              <span className="ml-2 text-xs text-white/30">({status.coverage_pct}% coverage)</span>
+          <div className="rounded-2xl border border-study-sage/30 bg-study-sage/10 px-4 py-3 flex items-center gap-3 backdrop-blur-sm">
+            <BarChart3 className="h-5 w-5 text-study-sage shrink-0" />
+            <p className="text-sm text-study-cream-muted">
+              <span className="font-medium text-study-cream">{status.embedded_chunks}</span> / {status.total_chunks} chunks embedded
+              <span className="ml-2 text-xs text-study-cream-muted/80">({status.coverage_pct}% coverage)</span>
             </p>
           </div>
         )}
@@ -236,6 +212,5 @@ export default function SearchPage() {
           </section>
         )}
       </main>
-    </div>
   );
 }

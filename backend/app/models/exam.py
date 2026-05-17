@@ -13,7 +13,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -93,7 +93,7 @@ class Attempt(Base):
     )
     # {str(question_id): answer_string}
     answers: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
-    score: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    score: Mapped[float | None] = mapped_column(Float, nullable=True)
     total: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Phase 8 — detailed grading results
     # {question_id: {correct, score, max_score, grading_method, similarity}}

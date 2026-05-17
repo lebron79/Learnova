@@ -1,21 +1,17 @@
 "use client";
 
+import { LearningPageHeader, learningMainClass } from "@/components/learning-shell";
+import { cn } from "@/lib/utils";
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
-import Cookies from "js-cookie";
 import {
-  ArrowLeft,
-  BrainCircuit,
   BookOpen,
   Check,
   GraduationCap,
   Loader2,
-  LogOut,
   Mail,
-  Pencil,
   User as UserIcon,
 } from "lucide-react";
-import { AnimatedBackground } from "@/components/animated-background";
 import { authApi } from "@/lib/api";
 import { User } from "@/types";
 
@@ -136,86 +132,20 @@ export default function ProfilePage() {
     }
   }
 
-  function handleLogout() {
-    Cookies.remove("access_token");
-    Cookies.remove("refresh_token");
-    router.push("/login");
-  }
-
   if (pageLoading) {
     return (
-      <div className="min-h-screen flex items-center justify-center" style={{ background: "#0a0a18" }}>
-        <Loader2 className="h-8 w-8 animate-spin text-indigo-400" />
+      <div className="min-h-screen flex items-center justify-center bg-study-ink text-study-cream">
+        <Loader2 className="h-8 w-8 animate-spin text-study-sage" />
       </div>
     );
   }
 
   return (
-    <div className="min-h-screen relative" style={{ background: "#0a0a18" }}>
-      <AnimatedBackground />
-
-      {/* Mesh blobs */}
-      <div className="pointer-events-none fixed inset-0 z-[1] overflow-hidden">
-        <div className="absolute top-[-20%] right-[-10%] h-[600px] w-[600px] rounded-full bg-indigo-600/15 blur-[140px]" />
-        <div className="absolute bottom-[-15%] left-[-8%] h-[500px] w-[500px] rounded-full bg-violet-600/15 blur-[140px]" />
-      </div>
-
-      {/* Dot grid */}
-      <div
-        className="pointer-events-none fixed inset-0 z-[1]"
-        style={{
-          backgroundImage: "radial-gradient(rgba(255,255,255,0.04) 1px, transparent 1px)",
-          backgroundSize: "40px 40px",
-        }}
+    <main className={cn(learningMainClass, "space-y-6")}>
+      <LearningPageHeader
+        title="Edit profile"
+        description="Update your personal details and choose an avatar."
       />
-
-      {/* Header */}
-      <header
-        className="sticky top-0 z-30 border-b border-white/8 backdrop-blur-2xl"
-        style={{ background: "rgba(10,10,24,0.7)" }}
-      >
-        <div className="max-w-3xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <button
-              onClick={() => router.push("/dashboard")}
-              className="flex items-center gap-1.5 text-sm text-white/50 hover:text-white/90 transition-colors"
-            >
-              <ArrowLeft className="h-4 w-4" />
-              <span className="hidden sm:inline">Dashboard</span>
-            </button>
-            <span className="text-white/20">|</span>
-            <div className="flex items-center gap-2">
-              <div className="h-7 w-7 rounded-lg bg-gradient-to-br from-indigo-500 to-violet-600 flex items-center justify-center">
-                <BrainCircuit className="h-4 w-4 text-white" />
-              </div>
-              <span className="font-bold text-base text-white">
-                Learn<span className="text-violet-400">ova</span>
-              </span>
-            </div>
-          </div>
-          <button
-            onClick={handleLogout}
-            className="flex items-center gap-1.5 text-sm text-white/50 hover:text-white/90 px-3 py-1.5 rounded-xl border border-white/10 hover:border-white/20 transition-all"
-            style={{ background: "rgba(255,255,255,0.04)" }}
-          >
-            <LogOut className="h-4 w-4" />
-            <span className="hidden sm:inline">Sign out</span>
-          </button>
-        </div>
-      </header>
-
-      <main className="relative z-10 max-w-3xl mx-auto px-4 sm:px-6 py-10 space-y-8">
-
-        {/* Page title */}
-        <div className="flex items-center gap-3">
-          <div className="h-11 w-11 rounded-xl bg-gradient-to-br from-indigo-500 to-violet-600 flex items-center justify-center shadow-lg shadow-indigo-500/30">
-            <Pencil className="h-5 w-5 text-white" />
-          </div>
-          <div>
-            <h1 className="text-2xl font-bold text-white tracking-tight">Edit Profile</h1>
-            <p className="text-sm text-white/40">Update your personal details</p>
-          </div>
-        </div>
 
         {/* Read-only info card */}
         <div
@@ -359,6 +289,5 @@ export default function ProfilePage() {
           </button>
         </form>
       </main>
-    </div>
   );
 }

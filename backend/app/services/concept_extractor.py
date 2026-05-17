@@ -1,20 +1,38 @@
-"""
-Concept extraction service — Phase 5: Knowledge Graph
-
-Improvements
-────────────
-- Parallel batches     : up to MAX_CONCURRENT LLM calls run simultaneously
-- Ollama /api/chat     : system+user messages → better JSON compliance
-- Single embed pass    : embeddings computed once, reused by router
-- Progress callbacks   : for SSE streaming endpoint
-- Tighter dedup (0.88) : catches more near-duplicates
-
-LLM routing (priority order)
-─────────────────────────────
-  1. OpenAI-compatible REST   (OPENAI_API_KEY set)
-  2. Ollama /api/chat         (OLLAMA_BASE_URL set)
-  3. No-op fallback
-"""
+# =============================================================================
+#  concept_extractor.py — Knowledge Graph Construction (Phase 5)
+#
+#  WHAT IT DOES:
+#  Sends document chunks to an LLM and extracts structured concepts with
+#  relationships. These concepts become the NODES and EDGES of the knowledge graph.
+#
+#  PIPELINE:
+#  1. GROUP chunks into batches (8,000 chars each, max 12 concepts per batch)
+#  2. CALL LLM concurrently (up to 3 parallel calls) for each batch:
+#       LLM returns: { name, description, related_to[], part_of[] }
+#  3. DEDUPLICATE via cosine similarity (threshold 0.88):
+#       "KNN" ≈ "K-Nearest Neighbor" → merge into one concept
+#  4. REMAP EVIDENCE: link each concept to the chunks that mention it
+#
+#  KNOWLEDGE GRAPH STRUCTURE:
+#  - Nodes: each unique concept (name + description + embedding)
+#  - Edges (concept_edges table):
+#      "related_to" → semantic relationship between peers
+#      "part_of"    → hierarchical relationship (sub-concept of broader concept)
+#
+#  LLM ROUTING (priority order):
+#  1. OpenAI-compatible REST API  (OPENAI_API_KEY set in .env)
+#  2. Ollama /api/chat            (OLLAMA_BASE_URL set in .env, runs locally)
+#  3. No-op fallback              (returns empty list — no LLM configured)
+#
+#  DEDUPLICATION DETAIL:
+#  - Embed all concept names using multilingual-e5-base
+#  - Compute pairwise cosine similarity (dot product of normalized vectors)
+#  - Greedy O(n²) merge: if sim >= 0.88 → keep the first, drop the duplicate
+#  - Fallback: case-insensitive name match if embedding model unavailable
+#
+#  CALLED FROM:
+#  backend/app/routers/concepts.py → POST /concepts/extract/{document_id}
+# =============================================================================
 
 from __future__ import annotations
 
@@ -30,10 +48,23 @@ import numpy as np
 
 log = logging.getLogger(__name__)
 
-DEDUP_THRESHOLD      = 0.88   # lower → catches more near-duplicates
-BATCH_CHARS          = 8_000  # chars per LLM call (bigger → fewer calls)
-MAX_CONCEPTS_PER_BATCH = 12   # cap per batch to keep responses tight
-MAX_CONCURRENT       = 3      # parallel LLM calls at once
+# ── Key constants — tunable without code changes ──────────────────────────────
+
+# Cosine similarity threshold for merging duplicate concepts.
+# 0.88 = "KNN" and "K-Nearest Neighbors" are duplicates, but
+#        "KNN" and "SVM" are not (even though both are classifiers).
+DEDUP_THRESHOLD      = 0.88
+
+# Max characters sent to the LLM in one call.
+# Larger batches = fewer LLM calls (cheaper) but less precision per concept.
+BATCH_CHARS          = 8_000
+
+# Max concepts the LLM is asked to extract per batch.
+# Keeps the LLM response size manageable and improves JSON reliability.
+MAX_CONCEPTS_PER_BATCH = 12
+
+# How many LLM calls run simultaneously (OpenAI only — Ollama is sequential).
+MAX_CONCURRENT       = 3
 
 
 # ── Structured output types ────────────────────────────────────────────────────
@@ -59,6 +90,9 @@ class ExtractionResult:
 
 
 # ── LLM prompt ────────────────────────────────────────────────────────────────
+# The system prompt instructs the LLM to return ONLY a JSON object.
+# The user prompt provides the actual text excerpt to analyze.
+# Temperature=0.1 keeps responses consistent and not too creative.
 
 _SYSTEM_PROMPT = """\
 You are a knowledge extraction assistant for an educational platform.
@@ -88,6 +122,9 @@ Extract concepts from the following course excerpt:
 
 
 # ── LLM drivers ───────────────────────────────────────────────────────────────
+# Two drivers for two backends. Both send the same system + user prompt.
+# _call_openai uses response_format: json_object for guaranteed JSON output.
+# _call_ollama uses format: "json" (Ollama's equivalent).
 
 async def _call_openai(text: str, settings: Any) -> list[ExtractedConcept]:
     """Call OpenAI-compatible endpoint (async, json mode)."""
@@ -209,6 +246,9 @@ async def _extract_from_text(text: str, settings: Any) -> list[ExtractedConcept]
 
 
 # ── Deduplication ──────────────────────────────────────────────────────────────
+# After running LLM extraction across many batches, many concepts overlap
+# (e.g. "K-Nearest Neighbors" from batch 1 and "KNN" from batch 7).
+# This section embeds all concept names and merges near-duplicates.
 
 def _cosine(a: list[float], b: list[float]) -> float:
     va, vb = np.array(a, dtype=np.float32), np.array(b, dtype=np.float32)

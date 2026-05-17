@@ -1,28 +1,74 @@
-"""
-Study material generation service — Phase 6.
-
-Generates: chapter summaries, flashcards per concept, question bank.
-Reuses the same OpenAI / Ollama dual-driver from concept_extractor.py.
-
-All LLM calls enforce strict JSON via system prompts and response_format (OpenAI)
-or Ollama's format=json. Responses are validated before persistence.
-"""
+# =============================================================================
+#  study_generator.py — Study material generation (Phase 6)
+#
+#  WHAT IT DOES:
+#  From one endpoint (POST /study/generate/{document_id}), generates all three
+#  types of study material using the LLM:
+#    A) SUMMARIES   — chapter-level text summaries with key bullet points
+#    B) FLASHCARDS  — front/back question-answer cards per concept
+#    C) QUESTIONS   — MCQ and short-answer exam questions per concept
+#
+#  HOW EACH WORKS:
+#
+#  A — SUMMARIES:
+#    - Groups chunks into sections of ~2,500 chars
+#    - LLM generates: { title, summary (3-6 sentences), key_points[] (4-7 items) }
+#    - Deduplication: if two summaries have Jaccard similarity >= 0.62, merge them
+#    - Why Jaccard? It's fast and works on word sets (no embedding needed)
+#
+#  B — FLASHCARDS (5 per concept):
+#    - Sends concept name + description + supporting chunk text to LLM
+#    - LLM generates: { front, back, difficulty, math_content[], figure_description }
+#    - LaTeX validation: rejects pseudo-math like \text{word} or bare variables
+#    - Figure attachment: if concept has associated figures (via embedding search),
+#      at least one flashcard gets figure_ids attached for display in frontend
+#
+#  C — QUESTIONS (3 per concept):
+#    - LLM generates either: MCQ (4 choices A-D) or short_answer
+#    - Each question has: stem, answer, explanation (1-2 sentences), citations
+#    - Difficulty is distributed: easy / medium / hard
+#    - Questions feed the exam question bank used by exams.py
+#
+#  LLM CONCURRENCY:
+#    - OpenAI: up to 6 concurrent calls (_concurrency_limit returns 6)
+#    - Ollama: 1 sequential call (local inference can't parallelize effectively)
+#
+#  CALLED FROM:
+#    backend/app/routers/study.py → POST /study/generate/{document_id}
+# =============================================================================
 
 from __future__ import annotations
 
 import json
 import logging
 import re
+import asyncio
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
 import httpx
 
+from app.services.llm_usage import LLMAuditContext, persist_llm_usage
+from app.services.math_normalize import normalize_math_content_list
+
 log = logging.getLogger(__name__)
 
-SUMMARY_BATCH_CHARS = 8_000    # chars fed to LLM per summary call
-CARDS_PER_CONCEPT   = 5        # flashcards to request per concept
-QUESTIONS_PER_CONCEPT = 3      # questions per concept (mixed difficulty)
+# ── Key constants ────────────────────────────────────────────────────────────
+SUMMARY_BATCH_CHARS   = 2_500  # Max chars per LLM summary call (keeps responses focused)
+SUMMARY_MIN_BATCH_CHARS = 1_000 # Don't summarize very short sections (not enough content)
+CARDS_PER_CONCEPT     = 5      # Flashcards generated per concept (5 × n_concepts total)
+QUESTIONS_PER_CONCEPT = 3      # Questions generated per concept (3 × n_concepts total)
+
+
+def _concurrency_limit(settings: Any) -> int:
+    """
+    Ollama runs one inference at a time on consumer hardware — queuing more
+    requests in parallel does not help and adds overhead.  OpenAI supports
+    real concurrency so we use a higher limit there.
+    """
+    if getattr(settings, "OPENAI_API_KEY", ""):
+        return 6
+    return 1  # Ollama: true serial is fastest
 
 
 # ── Data containers ────────────────────────────────────────────────────────────
@@ -131,16 +177,7 @@ def _fix_parsed_latex(obj: Any) -> Any:
     return obj
 
 
-async def _llm_call(prompt_system: str, prompt_user: str, settings: Any) -> str:
-    """Route to OpenAI or Ollama; return raw string."""
-    if getattr(settings, "OPENAI_API_KEY", ""):
-        return await _openai_call(prompt_system, prompt_user, settings)
-    if getattr(settings, "OLLAMA_BASE_URL", ""):
-        return await _ollama_call(prompt_system, prompt_user, settings)
-    return "{}"
-
-
-async def _openai_call(system: str, user: str, settings: Any) -> str:
+async def _openai_call(system: str, user: str, settings: Any) -> tuple[str, dict[str, Any]]:
     headers = {
         "Authorization": f"Bearer {settings.OPENAI_API_KEY}",
         "Content-Type": "application/json",
@@ -158,22 +195,109 @@ async def _openai_call(system: str, user: str, settings: Any) -> str:
     async with httpx.AsyncClient(timeout=90) as client:
         r = await client.post(f"{base}/chat/completions", json=payload, headers=headers)
         r.raise_for_status()
-    return r.json()["choices"][0]["message"]["content"]
+    data = r.json()
+    content = data["choices"][0]["message"]["content"]
+    usage_raw = data.get("usage") or {}
+    usage = {
+        "prompt_tokens": usage_raw.get("prompt_tokens"),
+        "completion_tokens": usage_raw.get("completion_tokens"),
+        "total_tokens": usage_raw.get("total_tokens"),
+    }
+    return content, usage
 
 
-async def _ollama_call(system: str, user: str, settings: Any) -> str:
+async def _ollama_call(system: str, user: str, settings: Any, *, num_predict: int = 1200) -> tuple[str, dict[str, Any]]:
+    """
+    Call Ollama with speed-optimised options for local inference:
+      - system / prompt separated (cleaner role handling for instruct models)
+      - num_predict caps output tokens — prevents the model rambling past the JSON
+      - num_ctx sized to the actual input so Ollama doesn't allocate a 32K KV cache
+      - temperature 0.1 — more deterministic, slightly faster sampling
+      - top_k 20 — smaller candidate pool, faster token selection
+    """
+    # Estimate input tokens (~4 chars per token) and add headroom
+    input_tokens = (len(system) + len(user)) // 4 + 64
+    num_ctx = max(1024, min(4096, input_tokens + num_predict + 128))
+
     payload = {
         "model": settings.OLLAMA_MODEL,
-        "prompt": system + "\n\n" + user,
+        "system": system,
+        "prompt": user,
         "stream": False,
         "format": "json",
+        "options": {
+            "temperature": 0.1,
+            "num_predict": num_predict,
+            "num_ctx": num_ctx,
+            "top_k": 20,
+        },
     }
     async with httpx.AsyncClient(timeout=180) as client:
         r = await client.post(
             f"{settings.OLLAMA_BASE_URL}/api/generate", json=payload
         )
         r.raise_for_status()
-    return r.json().get("response", "{}")
+    data = r.json()
+    text = data.get("response", "{}")
+    pe = data.get("prompt_eval_count")
+    ce = data.get("eval_count")
+    usage: dict[str, Any] = {}
+    if pe is not None:
+        usage["prompt_tokens"] = int(pe)
+    if ce is not None:
+        usage["completion_tokens"] = int(ce)
+    if not usage:
+        usage["prompt_tokens"] = (len(system) + len(user)) // 4
+        usage["completion_tokens"] = max(1, len(text) // 4)
+    pt = usage.get("prompt_tokens") or 0
+    ct = usage.get("completion_tokens") or 0
+    usage["total_tokens"] = pt + ct
+    return text, usage
+
+
+async def _llm_call(
+    prompt_system: str,
+    prompt_user: str,
+    settings: Any,
+    *,
+    num_predict: int = 1200,
+    audit: LLMAuditContext | None = None,
+    operation: str = "llm",
+) -> str:
+    """Route to OpenAI or Ollama; return raw string."""
+    if getattr(settings, "OPENAI_API_KEY", ""):
+        content, usage = await _openai_call(prompt_system, prompt_user, settings)
+        if audit:
+            await persist_llm_usage(
+                audit.db,
+                user_id=audit.user_id,
+                document_id=audit.document_id,
+                operation=operation,
+                provider="openai",
+                model=getattr(settings, "OPENAI_MODEL", None),
+                prompt_tokens=usage.get("prompt_tokens"),
+                completion_tokens=usage.get("completion_tokens"),
+                total_tokens=usage.get("total_tokens"),
+            )
+        return content
+    if getattr(settings, "OLLAMA_BASE_URL", ""):
+        content, usage = await _ollama_call(
+            prompt_system, prompt_user, settings, num_predict=num_predict
+        )
+        if audit:
+            await persist_llm_usage(
+                audit.db,
+                user_id=audit.user_id,
+                document_id=audit.document_id,
+                operation=operation,
+                provider="ollama",
+                model=getattr(settings, "OLLAMA_MODEL", None),
+                prompt_tokens=usage.get("prompt_tokens"),
+                completion_tokens=usage.get("completion_tokens"),
+                total_tokens=usage.get("total_tokens"),
+            )
+        return content
+    return "{}"
 
 
 def _parse(raw: str) -> dict:
@@ -197,6 +321,10 @@ Rules:
 - "title"      : short chapter/section title inferred from the content (≤ 8 words)
 - "summary"    : 3–6 sentence paragraph summarising the key ideas
 - "key_points" : list of 4–7 concise bullet-point takeaways (plain strings, no bullets)
+- Focus only on the provided excerpt, not generic background.
+- Avoid repeating content that would fit another section.
+- Prefer concrete details (definitions, formulas, algorithm steps, constraints).
+- Do not produce boilerplate intros like "X is an algorithm..." unless the excerpt is truly introductory.
 
 Return ONLY valid JSON. No markdown fences.
 
@@ -211,48 +339,139 @@ Return ONLY valid JSON. No markdown fences.
 async def generate_summaries(
     chunks: list[Any],
     settings: Any,
+    audit: LLMAuditContext | None = None,
 ) -> list[GeneratedSummary]:
-    """Batch chunks → chapter summaries."""
+    """Batch chunks into section-sized windows → summaries."""
     if not _llm_available(settings):
         log.info("No LLM configured — summary generation skipped.")
         return []
 
-    summaries: list[GeneratedSummary] = []
-    batch_text = ""
-    batch_idx = 0
-
-    async def _flush(text: str, idx: int) -> None:
+    async def _flush(text: str, idx: int, sem: asyncio.Semaphore) -> GeneratedSummary | None:
         user = f"Course excerpt:\n\n{text}"
         try:
-            raw = await _llm_call(_SUMMARY_SYSTEM, user, settings)
-            data = _parse(raw)
-            summaries.append(
-                GeneratedSummary(
-                    chapter_index=idx,
-                    chapter_title=str(data.get("title", f"Chapter {idx + 1}")).strip(),
-                    content=str(data.get("summary", "")).strip(),
-                    key_points=[
-                        str(p).strip()
-                        for p in data.get("key_points", [])
-                        if p
-                    ],
+            async with sem:
+                raw = await _llm_call(
+                    _SUMMARY_SYSTEM,
+                    user,
+                    settings,
+                    num_predict=700,
+                    audit=audit,
+                    operation="summary",
                 )
+            data = _parse(raw)
+            return GeneratedSummary(
+                chapter_index=idx,
+                chapter_title=str(data.get("title", f"Chapter {idx + 1}")).strip(),
+                content=str(data.get("summary", "")).strip(),
+                key_points=[
+                    str(p).strip()
+                    for p in data.get("key_points", [])
+                    if p
+                ],
             )
         except Exception as exc:
             log.warning("Summary generation failed for batch %d: %s", idx, exc)
+            return None
+
+    def _split_oversized_text(text: str, limit: int) -> list[str]:
+        if len(text) <= limit:
+            return [text]
+        parts: list[str] = []
+        buf = ""
+        for para in text.split("\n\n"):
+            cand = f"{buf}\n\n{para}" if buf else para
+            if len(cand) <= limit:
+                buf = cand
+            else:
+                if buf:
+                    parts.append(buf.strip())
+                if len(para) <= limit:
+                    buf = para
+                else:
+                    # Hard split very large paragraph
+                    for i in range(0, len(para), limit):
+                        parts.append(para[i:i + limit].strip())
+                    buf = ""
+        if buf.strip():
+            parts.append(buf.strip())
+        return [p for p in parts if p]
+
+    sections: list[str] = []
+    current = ""
+    current_heading: str | None = None
 
     for chunk in chunks:
-        text = chunk.content or ""
-        if len(batch_text) + len(text) > SUMMARY_BATCH_CHARS and batch_text:
-            await _flush(batch_text, batch_idx)
-            batch_idx += 1
-            batch_text = ""
-        batch_text += f"\n\n{text}"
+        text = (chunk.content or "").strip()
+        if not text:
+            continue
+        heading = getattr(chunk, "heading", None)
+        heading_changed = bool(heading and heading != current_heading)
 
-    if batch_text:
-        await _flush(batch_text, batch_idx)
+        if heading_changed and len(current) >= SUMMARY_MIN_BATCH_CHARS:
+            sections.append(current.strip())
+            current = ""
+        current_heading = heading or current_heading
 
-    return summaries
+        piece = text
+        candidate = f"{current}\n\n{piece}" if current else piece
+        if len(candidate) <= SUMMARY_BATCH_CHARS:
+            current = candidate
+            continue
+
+        if current:
+            sections.append(current.strip())
+            current = ""
+        for sub in _split_oversized_text(piece, SUMMARY_BATCH_CHARS):
+            if len(sub) >= SUMMARY_MIN_BATCH_CHARS:
+                sections.append(sub)
+            else:
+                current = f"{current}\n\n{sub}".strip() if current else sub
+                if len(current) >= SUMMARY_BATCH_CHARS:
+                    sections.append(current.strip())
+                    current = ""
+
+    if current.strip():
+        sections.append(current.strip())
+
+    # Fallback: ensure at least one section if all chunks were tiny.
+    if not sections:
+        merged = "\n\n".join((c.content or "").strip() for c in chunks if (c.content or "").strip())
+        if merged.strip():
+            sections.append(merged[:SUMMARY_BATCH_CHARS])
+
+    sem = asyncio.Semaphore(_concurrency_limit(settings))
+    results = await asyncio.gather(*[_flush(section, i, sem) for i, section in enumerate(sections)])
+    summaries = [r for r in results if r is not None]
+
+    def _norm_tokens(s: str) -> set[str]:
+        words = re.sub(r"[^a-z0-9 ]", " ", s.lower()).split()
+        return {w for w in words if len(w) >= 4}
+
+    def _jaccard(a: set[str], b: set[str]) -> float:
+        if not a or not b:
+            return 0.0
+        inter = len(a & b)
+        union = len(a | b)
+        return inter / union if union else 0.0
+
+    # De-duplicate repetitive summaries (common with smaller local models).
+    deduped: list[GeneratedSummary] = []
+    for s in summaries:
+        s_tokens = _norm_tokens((s.chapter_title or "") + " " + (s.content or ""))
+        is_dup = False
+        for kept in deduped:
+            k_tokens = _norm_tokens((kept.chapter_title or "") + " " + (kept.content or ""))
+            if _jaccard(s_tokens, k_tokens) >= 0.62:
+                is_dup = True
+                break
+        if not is_dup:
+            deduped.append(s)
+
+    # Reindex after filtering duplicates.
+    for i, s in enumerate(deduped):
+        s.chapter_index = i
+
+    return deduped
 
 
 # ── Flashcard generation ───────────────────────────────────────────────────────
@@ -268,10 +487,12 @@ Rules for each flashcard:
   "The formula is $\\\\frac{{a}}{{b}}$."
   But for normal sentences just write plain text without LaTeX.
 - "difficulty": "easy" | "medium" | "hard" — vary them.
-- "math_content": a list of REAL math formulas ONLY.
-  Each entry must be a LaTeX equation, NOT plain words.
-  GOOD examples: ["\\\\frac{{1}}{{N}} \\\\sum_{{i=1}}^{{N}} x_i", "d(x,y) = \\\\sqrt{{\\\\sum (x_i - y_i)^2}}"]
-  BAD examples (NEVER do this): ["\\\\text{{distance}}", "\\\\text{{n}}", "k", "clusters"]
+- "math_content": a list of REAL math formulas ONLY (max 2 per card).
+  Each entry must be ONE formula wrapped in $...$ — no English words outside the delimiters.
+  GOOD: ["$f: \\\\mathbb{{R}}^n \\\\to \\\\mathbb{{R}}$", "$\\\\|f(x)-g(x)|<\\\\epsilon$"]
+  Piecewise functions MUST use \\\\begin{{cases}}...\\\\end{{cases}} with \\\\ and &:
+  GOOD: ["$f(x)=\\\\begin{{cases}} 1 & \\\\text{{if }} x>0 \\\\\\\\ 0 & \\\\text{{otherwise}} \\\\end{{cases}}$"]
+  BAD: ["$f(x) = {{ 1 if x > 0 0 otherwise }}$", "f: \\\\mathbb{{R}}^n \\\\to \\\\mathbb{{R}}$ where K is compact"]
   If the concept has no real math formulas, use an empty list [].
 - "figure_description": one sentence describing a relevant graph/chart, or "".
 - "has_figure": true if a graph/chart is relevant, false otherwise.
@@ -300,6 +521,7 @@ async def generate_flashcards(
     settings: Any,
     figure_ocr_map: dict[str, str] | None = None,     # concept.name → figure OCR text
     figure_id_map: dict[str, list[str]] | None = None, # concept.name → list of figure UUIDs
+    audit: LLMAuditContext | None = None,
 ) -> list[GeneratedFlashcard]:
     if not _llm_available(settings):
         log.info("No LLM configured — flashcard generation skipped.")
@@ -307,7 +529,11 @@ async def generate_flashcards(
 
     flashcards: list[GeneratedFlashcard] = []
 
-    for concept in concepts:
+    sem = asyncio.Semaphore(_concurrency_limit(settings))
+
+    async def _generate_for_concept(concept: Any) -> list[GeneratedFlashcard]:
+        local_cards: list[GeneratedFlashcard] = []
+        figure_attached_count = 0
         evidence = evidence_map.get(concept.name, "")
         figure_ocr = (figure_ocr_map or {}).get(concept.name, "")
         concept_figure_ids = (figure_id_map or {}).get(concept.name, [])
@@ -325,7 +551,15 @@ async def generate_flashcards(
             f"{figure_section}"
         )
         try:
-            raw = await _llm_call(_FLASHCARD_SYSTEM, user, settings)
+            async with sem:
+                raw = await _llm_call(
+                    _FLASHCARD_SYSTEM,
+                    user,
+                    settings,
+                    num_predict=1200,
+                    audit=audit,
+                    operation="flashcards",
+                )
             data = _parse(raw)
             for card in data.get("flashcards", []):
                 front = str(card.get("front", "")).strip()
@@ -338,46 +572,36 @@ async def generate_flashcards(
                     for m in card.get("math_content", [])
                     if m and str(m).strip()
                 ]
-                # Filter out plain-English junk: real math must have
-                # a genuine LaTeX math command (\frac, \sum, \sqrt etc)
-                # or contain operators/symbols.  \text{word} alone is NOT math.
-                def _is_real_math(expr: str) -> bool:
-                    # Strip outer \text{...} — if nothing remains, it's junk
-                    stripped = re.sub(r'\\text\{[^}]*\}', '', expr).strip()
-                    if not stripped:
-                        return False
-                    # Must have a real math operator/command/symbol
-                    return bool(re.search(
-                        r'\\(?:frac|sum|prod|int|sqrt|bar|hat|vec|dot|lim|log|sin|cos|tan|exp|inf|sup|min|max|binom|partial|nabla)'
-                        r'|[=+^_{}]|\d.*[+\-*/=]',
-                        expr
-                    ))
-                math_content = [m for m in math_content_raw if _is_real_math(m)]
+                math_content = normalize_math_content_list(math_content_raw)[:2]
                 figure_description = str(
                     card.get("figure_description", "")
                 ).strip()
                 has_figure_flag = bool(card.get("has_figure", False))
-                # Clean up back text: strip \text{...} wrappers around
-                # plain English that the LLM sometimes adds
                 if back.startswith('\\text{') and back.endswith('}'):
-                    # Entire back is wrapped in \text{...}
                     back = back[6:-1]
-                # Also handle nested \text{} fragments in the middle
-                back = re.sub(
-                    r'\\text\{([^}]+)\}',
-                    r'\1',
-                    back
-                )
-                # Strip literal \$ wrappers that LLM sometimes adds
-                for old, new in [('\\$', '$'), ('\$', '$')]:
+                back = re.sub(r'\\text\{([^}]+)\}', r'\1', back)
+                for old, new in [(r"\\$", "$"), (r"\$", "$")]:
                     back = back.replace(old, new)
+                # Drop math_content entries duplicated in back (avoid double render)
+                if back and math_content:
+                    math_content = [
+                        m for m in math_content
+                        if m.replace("$", "").strip() not in back.replace("$", "")
+                    ]
 
                 if front and back:
-                    attach_ids = concept_figure_ids if (
-                        concept_figure_ids and
-                        (has_figure_flag or figure_description)
-                    ) else []
-                    flashcards.append(
+                    # Only attach a course figure when the card is figure-related — not on
+                    # every card for the concept (avoids the same image on all 5 cards).
+                    attach_ids: list[str] = []
+                    if concept_figure_ids and (
+                        has_figure_flag
+                        or figure_description
+                        or (figure_attached_count == 0 and len(concept_figure_ids) == 1)
+                    ):
+                        idx = min(figure_attached_count, len(concept_figure_ids) - 1)
+                        attach_ids = [concept_figure_ids[idx]]
+                        figure_attached_count += 1
+                    local_cards.append(
                         GeneratedFlashcard(
                             front=front,
                             back=back,
@@ -391,6 +615,11 @@ async def generate_flashcards(
                     )
         except Exception as exc:
             log.warning("Flashcard generation failed for concept %r: %s", concept.name, exc)
+        return local_cards
+
+    batches = await asyncio.gather(*[_generate_for_concept(c) for c in concepts])
+    for b in batches:
+        flashcards.extend(b)
 
     return flashcards
 
@@ -435,6 +664,7 @@ async def generate_questions(
     concepts: list[Any],
     evidence_map: dict[str, str],
     settings: Any,
+    audit: LLMAuditContext | None = None,
 ) -> list[GeneratedQuestion]:
     if not _llm_available(settings):
         log.info("No LLM configured — question generation skipped.")
@@ -442,7 +672,10 @@ async def generate_questions(
 
     questions: list[GeneratedQuestion] = []
 
-    for concept in concepts:
+    sem = asyncio.Semaphore(_concurrency_limit(settings))
+
+    async def _generate_for_concept(concept: Any) -> list[GeneratedQuestion]:
+        local_questions: list[GeneratedQuestion] = []
         evidence = evidence_map.get(concept.name, "")
         user = (
             f"Concept: {concept.name}\n"
@@ -450,7 +683,15 @@ async def generate_questions(
             f"Evidence from course:\n{evidence[:1500]}"
         )
         try:
-            raw = await _llm_call(_QUESTION_SYSTEM, user, settings)
+            async with sem:
+                raw = await _llm_call(
+                    _QUESTION_SYSTEM,
+                    user,
+                    settings,
+                    num_predict=1400,
+                    audit=audit,
+                    operation="questions",
+                )
             data = _parse(raw)
             for q in data.get("questions", []):
                 stem = str(q.get("stem", "")).strip()
@@ -476,7 +717,7 @@ async def generate_questions(
                     if c
                 ]
                 if stem and answer:
-                    questions.append(
+                    local_questions.append(
                         GeneratedQuestion(
                             stem=stem,
                             question_type=qtype,
@@ -490,6 +731,11 @@ async def generate_questions(
                     )
         except Exception as exc:
             log.warning("Question generation failed for concept %r: %s", concept.name, exc)
+        return local_questions
+
+    batches = await asyncio.gather(*[_generate_for_concept(c) for c in concepts])
+    for b in batches:
+        questions.extend(b)
 
     return questions
 

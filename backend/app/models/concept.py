@@ -31,12 +31,23 @@ class Concept(Base):
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     # 768-dim embedding of the concept name (used for deduplication)
     embedding: Mapped[list[float] | None] = mapped_column(ARRAY(Float), nullable=True)
+    # Nearest canonical topic (cross-student leaderboard grouping), if similarity ≥ threshold
+    canonical_topic_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("canonical_topics.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    canonical_match_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
 
     # ── relationships ──────────────────────────────────────────────────────────
     document: Mapped["Document"] = relationship("Document", back_populates="concepts")  # type: ignore[name-defined]
+    canonical_topic: Mapped["CanonicalTopic | None"] = relationship(
+        "CanonicalTopic",
+        back_populates="concepts",
+    )
 
     source_edges: Mapped[list[ConceptEdge]] = relationship(
         "ConceptEdge",

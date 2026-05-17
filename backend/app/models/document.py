@@ -14,6 +14,9 @@ class Document(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
+    repository_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("repositories.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     filename: Mapped[str] = mapped_column(String(500), nullable=False)
     original_filename: Mapped[str] = mapped_column(String(500), nullable=False)
     file_path: Mapped[str] = mapped_column(String(1000), nullable=False)
@@ -31,6 +34,7 @@ class Document(Base):
     )
 
     # relationships — cascade="all, delete-orphan" ensures ORM-level cleanup
+    repository: Mapped["Repository | None"] = relationship("Repository", back_populates="documents")
     chunks: Mapped[list["Chunk"]] = relationship(
         "Chunk", back_populates="document", cascade="all, delete-orphan", passive_deletes=True
     )
@@ -52,6 +56,10 @@ class Document(Base):
     exams: Mapped[list["Exam"]] = relationship(
         "Exam", cascade="all, delete-orphan", passive_deletes=True
     )
+
+    @property
+    def repository_name(self) -> str | None:
+        return self.repository.name if self.repository is not None else None
 
     def __repr__(self) -> str:
         return f"<Document id={self.id} filename={self.original_filename} status={self.status}>"

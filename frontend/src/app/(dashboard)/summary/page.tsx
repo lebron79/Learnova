@@ -1,12 +1,18 @@
 "use client";
 
+import {
+  CourseDocumentSelect,
+  LearningPageHeader,
+  learningMainClass,
+  resolveInitialCourseId,
+} from "@/components/learning-shell";
+import { studyPrimaryButtonClass } from "@/components/study-shell";
+import { cn } from "@/lib/utils";
 import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Cookies from "js-cookie";
 import {
-  ArrowLeft,
   BookOpen,
-  BrainCircuit,
   ChevronDown,
   ChevronUp,
   Loader2,
@@ -14,12 +20,9 @@ import {
   Sparkles,
   FileText,
 } from "lucide-react";
-import { AnimatedBackground } from "@/components/animated-background";
 import { documentsApi, studyApi } from "@/lib/api";
 import { getTranslationParams } from "@/lib/language";
 import { DocumentOut, GenerationResponse, SummaryListResponse, SummaryOut } from "@/types";
-
-// ── Helpers ────────────────────────────────────────────────────────────────────
 
 function SummaryCard({ summary, index }: { summary: SummaryOut; index: number }) {
   const [open, setOpen] = useState(index === 0);
@@ -69,8 +72,6 @@ function SummaryCard({ summary, index }: { summary: SummaryOut; index: number })
   );
 }
 
-// ── Page ───────────────────────────────────────────────────────────────────────
-
 export default function SummaryPage() {
   const router = useRouter();
 
@@ -95,7 +96,7 @@ export default function SummaryPage() {
       .then((res) => {
         const ready = (res.data as DocumentOut[]).filter((d) => d.status === "ready");
         setDocuments(ready);
-        if (ready.length > 0) setSelectedDocId(ready[0].id);
+        setSelectedDocId(resolveInitialCourseId(ready));
       })
       .catch(() => setError("Failed to load documents."))
       .finally(() => setLoadingDocs(false));
@@ -119,6 +120,8 @@ export default function SummaryPage() {
     if (selectedDocId) {
       setGenResult(null);
       loadSummaries(selectedDocId);
+    } else {
+      setData(null);
     }
   }, [selectedDocId, loadSummaries]);
 
@@ -129,12 +132,12 @@ export default function SummaryPage() {
     setGenProgress(0);
 
     const STAGES: Array<{ label: string; target: number; delay: number }> = [
-      { label: "Extracting concepts…",          target: 12,  delay: 400  },
-      { label: "Building context from chunks…", target: 28,  delay: 1200 },
-      { label: "Generating summaries (LLM)…",   target: 65,  delay: 6000 },
-      { label: "Generating flashcards…",         target: 80,  delay: 3000 },
-      { label: "Generating questions…",          target: 90,  delay: 2000 },
-      { label: "Saving to database…",            target: 97,  delay: 1000 },
+      { label: "Extracting concepts…", target: 12, delay: 400 },
+      { label: "Building context from chunks…", target: 28, delay: 1200 },
+      { label: "Generating summaries (LLM)…", target: 65, delay: 6000 },
+      { label: "Generating flashcards…", target: 80, delay: 3000 },
+      { label: "Generating questions…", target: 90, delay: 2000 },
+      { label: "Saving to database…", target: 97, delay: 1000 },
     ];
     const intervals: ReturnType<typeof setInterval>[] = [];
     let stageIdx = 0;
@@ -142,7 +145,13 @@ export default function SummaryPage() {
       if (stageIdx >= STAGES.length) {
         setGenStep("Finalising — please wait…");
         const creep = setInterval(() => {
-          setGenProgress((p) => { if (p >= 99) { clearInterval(creep); return p; } return p + 0.06; });
+          setGenProgress((p) => {
+            if (p >= 99) {
+              clearInterval(creep);
+              return p;
+            }
+            return p + 0.06;
+          });
         }, 400);
         intervals.push(creep);
         return;
@@ -155,7 +164,11 @@ export default function SummaryPage() {
       const interval = setInterval(() => {
         tick++;
         setGenProgress((prev) => Math.min(prev + (target - prev) * (tick / steps), target));
-        if (tick >= steps) { clearInterval(interval); stageIdx++; advance(); }
+        if (tick >= steps) {
+          clearInterval(interval);
+          stageIdx++;
+          advance();
+        }
       }, TICK);
       intervals.push(interval);
     };
@@ -172,7 +185,7 @@ export default function SummaryPage() {
       intervals.forEach(clearInterval);
       setError(
         (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ??
-          "Generation failed."
+          "Generation failed.",
       );
     } finally {
       setGenerating(false);
@@ -184,116 +197,119 @@ export default function SummaryPage() {
   const selectedDoc = documents.find((d) => d.id === selectedDocId);
 
   return (
-    <div className="min-h-screen relative" style={{ background: "#0a0a18" }}>
-      <AnimatedBackground />
-      <div className="pointer-events-none fixed inset-0 z-[1] overflow-hidden">
-        <div className="absolute top-[-20%] right-[-10%] h-[600px] w-[600px] rounded-full bg-indigo-600/15 blur-[140px]" />
-        <div className="absolute bottom-[-15%] left-[-8%] h-[500px] w-[500px] rounded-full bg-violet-600/15 blur-[140px]" />
-      </div>
-      <div className="pointer-events-none fixed inset-0 z-[1]" style={{ backgroundImage: "radial-gradient(rgba(255,255,255,0.04) 1px, transparent 1px)", backgroundSize: "40px 40px" }} />
-
-      <header className="sticky top-0 z-30 border-b border-white/8 backdrop-blur-2xl" style={{ background: "rgba(10,10,24,0.7)" }}>
-        <div className="max-w-4xl mx-auto px-4 h-16 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <button onClick={() => router.push("/dashboard")} className="flex items-center gap-1.5 text-sm text-white/50 hover:text-white/90 transition-colors">
-              <ArrowLeft className="h-4 w-4" />
-              Dashboard
-            </button>
-            <span className="text-white/20">|</span>
-            <div className="flex items-center gap-2">
-              <div className="h-7 w-7 rounded-lg bg-gradient-to-br from-indigo-500 to-violet-600 flex items-center justify-center">
-                <BrainCircuit className="h-4 w-4 text-white" />
-              </div>
-              <span className="font-bold text-base text-white flex items-center gap-2">
-                <FileText className="h-4 w-4 text-indigo-400" /> Summaries
-              </span>
-            </div>
-          </div>
-          {!loadingDocs && documents.length > 0 && (
-            <div className="flex items-center gap-2">
-              <BookOpen className="h-4 w-4 text-white/30" />
-              <select
-                className="text-sm px-3 py-1.5 rounded-xl border border-white/10 text-white/70 outline-none focus:border-indigo-500/50"
-                style={{ background: "rgba(255,255,255,0.06)" }}
-                value={selectedDocId}
-                onChange={(e) => setSelectedDocId(e.target.value)}
-              >
-                {documents.map((d) => (
-                  <option key={d.id} value={d.id} style={{ background: "#0a0a18" }}>
-                    {d.original_filename.length > 40 ? d.original_filename.slice(0, 37) + "…" : d.original_filename}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-        </div>
-      </header>
-
-      <main className="relative z-10 max-w-4xl mx-auto px-4 py-8 space-y-6">
-        {selectedDoc && (
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div>
-              <h1 className="text-2xl font-bold text-white tracking-tight">Chapter Summaries</h1>
-              <p className="text-white/40 text-sm mt-0.5">{selectedDoc.original_filename}</p>
-            </div>
+    <main className={cn(learningMainClass, "space-y-6")}>
+      <LearningPageHeader
+        title="Chapter Summaries"
+        description="AI-generated chapter breakdowns for a single course PDF."
+        toolbar={
+          !loadingDocs && documents.length > 0 ? (
+            <CourseDocumentSelect
+              documents={documents}
+              value={selectedDocId}
+              onChange={setSelectedDocId}
+            />
+          ) : undefined
+        }
+        actions={
+          selectedDoc ? (
             <div className="flex gap-2">
               {(data?.total ?? 0) > 0 && (
-                <button onClick={() => loadSummaries(selectedDocId)} disabled={loading} className="flex items-center gap-1.5 px-4 py-2 rounded-xl border border-white/10 text-sm text-white/60 hover:text-white/90 hover:border-white/20 transition-all disabled:opacity-50" style={{ background: "rgba(255,255,255,0.04)" }}>
+                <button
+                  onClick={() => loadSummaries(selectedDocId)}
+                  disabled={loading}
+                  className="flex items-center gap-1.5 px-4 py-2 rounded-xl border border-study-border text-sm text-study-cream-muted hover:text-study-cream transition-all disabled:opacity-50 bg-study-surface/80"
+                >
                   <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} /> Refresh
                 </button>
               )}
-              <button onClick={handleGenerate} disabled={generating} className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold text-white transition-all hover:-translate-y-0.5 hover:shadow-lg hover:shadow-indigo-500/20 disabled:opacity-50" style={{ background: "linear-gradient(135deg, #6366f1, #8b5cf6)" }}>
+              <button
+                onClick={handleGenerate}
+                disabled={generating}
+                className={cn(studyPrimaryButtonClass(generating), "inline-flex items-center gap-1.5")}
+              >
                 {generating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
                 {(data?.total ?? 0) > 0 ? "Re-generate" : "Generate"}
               </button>
             </div>
-          </div>
-        )}
+          ) : undefined
+        }
+      />
 
-        {generating && (
-          <div className="rounded-2xl border border-indigo-500/30 p-5 space-y-3 backdrop-blur-xl" style={{ background: "rgba(99,102,241,0.08)" }}>
-            <div className="flex items-center justify-between text-sm">
-              <span className="flex items-center gap-2 font-medium text-white/70"><Loader2 className="h-4 w-4 animate-spin text-indigo-400" />{genStep}</span>
-              <span className="text-white/30">{Math.round(genProgress)}%</span>
-            </div>
-            <div className="h-2 w-full rounded-full overflow-hidden" style={{ background: "rgba(255,255,255,0.08)" }}>
-              <div className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-violet-500 transition-all duration-300" style={{ width: `${genProgress}%` }} />
-            </div>
-            <p className="text-xs text-white/30">Generating study materials via LLM — this may take 1–3 minutes.</p>
-          </div>
-        )}
+      {!loadingDocs && documents.length > 0 && !selectedDocId && (
+        <div className="rounded-2xl border border-study-border py-10 text-center bg-study-surface/80">
+          <BookOpen className="h-8 w-8 mx-auto text-study-cream-muted/40 mb-3" />
+          <p className="font-medium text-study-cream">Select a course</p>
+          <p className="text-sm text-study-cream-muted mt-1">Choose a PDF above to view or generate summaries.</p>
+        </div>
+      )}
 
-        {genResult && <div className="rounded-xl border border-teal-500/30 px-4 py-3 text-sm text-teal-300" style={{ background: "rgba(20,184,166,0.08)" }}>{genResult.message}</div>}
-        {error && <div className="rounded-xl border border-white/20 px-4 py-3 text-sm text-white/60" style={{ background: "rgba(255,255,255,0.06)" }}>{error}</div>}
-
-        {(loadingDocs || loading) && (
-          <div className="flex items-center gap-2 text-white/40">
-            <Loader2 className="h-4 w-4 animate-spin" /> Loading…
+      {generating && (
+        <div className="rounded-2xl border border-indigo-500/30 p-5 space-y-3 backdrop-blur-xl" style={{ background: "rgba(99,102,241,0.08)" }}>
+          <div className="flex items-center justify-between text-sm">
+            <span className="flex items-center gap-2 font-medium text-white/70">
+              <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
+              {genStep}
+            </span>
+            <span className="text-white/30">{Math.round(genProgress)}%</span>
           </div>
-        )}
-
-        {!loadingDocs && documents.length === 0 && (
-          <div className="rounded-2xl border border-white/10 py-12 text-center backdrop-blur-xl" style={{ background: "rgba(255,255,255,0.04)" }}>
-            <BookOpen className="h-8 w-8 mx-auto text-white/20 mb-3" />
-            <p className="font-medium text-white/60">No ready documents found</p>
-            <button onClick={() => router.push("/upload")} className="mt-4 px-4 py-2 rounded-xl text-sm font-semibold text-white" style={{ background: "linear-gradient(135deg, #6366f1, #8b5cf6)" }}>Upload a document</button>
+          <div className="h-2 w-full rounded-full overflow-hidden" style={{ background: "rgba(255,255,255,0.08)" }}>
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-violet-500 transition-all duration-300"
+              style={{ width: `${genProgress}%` }}
+            />
           </div>
-        )}
+          <p className="text-xs text-white/30">Generating study materials via LLM — this may take 1–3 minutes.</p>
+        </div>
+      )}
 
-        {!loading && data && data.total === 0 && selectedDoc && (
-          <div className="rounded-2xl border border-white/10 py-12 text-center backdrop-blur-xl" style={{ background: "rgba(255,255,255,0.04)" }}>
-            <FileText className="h-8 w-8 mx-auto text-white/20 mb-3" />
-            <p className="font-medium text-white/60">No summaries yet</p>
-            <p className="text-sm text-white/30 mt-1">Click <span className="font-semibold text-white/50">Generate</span> to create chapter summaries.</p>
-          </div>
-        )}
+      {genResult && (
+        <div className="rounded-xl border border-teal-500/30 px-4 py-3 text-sm text-teal-300" style={{ background: "rgba(20,184,166,0.08)" }}>
+          {genResult.message}
+        </div>
+      )}
+      {error && (
+        <div className="rounded-xl border border-white/20 px-4 py-3 text-sm text-white/60" style={{ background: "rgba(255,255,255,0.06)" }}>
+          {error}
+        </div>
+      )}
 
-        {!loading && data && data.total > 0 && (
-          <div className="space-y-3">
-            {data.summaries.map((s, i) => <SummaryCard key={s.id} summary={s} index={i} />)}
-          </div>
-        )}
-      </main>
-    </div>
+      {selectedDocId && (loadingDocs || loading) && (
+        <div className="flex items-center gap-2 text-white/40">
+          <Loader2 className="h-4 w-4 animate-spin" /> Loading…
+        </div>
+      )}
+
+      {!loadingDocs && documents.length === 0 && (
+        <div className="rounded-2xl border border-white/10 py-12 text-center backdrop-blur-xl" style={{ background: "rgba(255,255,255,0.04)" }}>
+          <BookOpen className="h-8 w-8 mx-auto text-white/20 mb-3" />
+          <p className="font-medium text-white/60">No ready documents found</p>
+          <button
+            onClick={() => router.push("/upload")}
+            className="mt-4 px-4 py-2 rounded-xl text-sm font-semibold text-white"
+            style={{ background: "linear-gradient(135deg, #6366f1, #8b5cf6)" }}
+          >
+            Upload a document
+          </button>
+        </div>
+      )}
+
+      {!loading && data && data.total === 0 && selectedDoc && (
+        <div className="rounded-2xl border border-white/10 py-12 text-center backdrop-blur-xl" style={{ background: "rgba(255,255,255,0.04)" }}>
+          <FileText className="h-8 w-8 mx-auto text-white/20 mb-3" />
+          <p className="font-medium text-white/60">No summaries yet</p>
+          <p className="text-sm text-white/30 mt-1">
+            Click <span className="font-semibold text-white/50">Generate</span> to create chapter summaries.
+          </p>
+        </div>
+      )}
+
+      {!loading && data && data.total > 0 && (
+        <div className="space-y-3">
+          {data.summaries.map((s, i) => (
+            <SummaryCard key={s.id} summary={s} index={i} />
+          ))}
+        </div>
+      )}
+    </main>
   );
 }

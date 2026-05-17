@@ -54,7 +54,41 @@
     @apply border-border;
   }
   body {
-    @apply bg-background text-foreground antialiased;
+    @apply antialiased bg-study-ink text-study-cream;
+  }
+  ::selection {
+    background: rgba(45, 212, 191, 0.35);
+    color: #0c1222;
+  }
+}
+
+/* App chrome — deep glass */
+.study-header-surface {
+  background: linear-gradient(
+    180deg,
+    rgba(12, 20, 36, 0.88) 0%,
+    rgba(7, 11, 20, 0.85) 100%
+  );
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+@layer components {
+  /**
+   * Native <select> on Windows often uses a light system surface with inherited
+   * light text — use dark scheme + solid background so the filename stays readable.
+   */
+  .study-native-select {
+    @apply text-sm px-3 py-2 rounded-xl border outline-none;
+    @apply border-white/20 bg-slate-950 text-slate-100;
+    @apply focus:border-teal-400/50 focus:ring-1 focus:ring-teal-400/25;
+    color-scheme: dark;
+  }
+  .study-native-select:disabled {
+    @apply opacity-60 cursor-not-allowed;
+  }
+
+  .learning-select {
+    @apply study-native-select rounded-lg;
   }
 }
 
@@ -68,10 +102,10 @@
   }
 }
 
-/* ── Custom scrollbar — sleek glass look ─────────────────────────────────── */
+/* Scrollbar */
 * {
   scrollbar-width: thin;
-  scrollbar-color: rgba(99, 102, 241, 0.35) transparent;
+  scrollbar-color: rgba(45, 212, 191, 0.35) transparent;
 }
 *::-webkit-scrollbar {
   width: 6px;
@@ -81,11 +115,11 @@
   background: transparent;
 }
 *::-webkit-scrollbar-thumb {
-  background: linear-gradient(180deg, rgba(99, 102, 241, 0.4), rgba(139, 92, 246, 0.4));
+  background: linear-gradient(180deg, rgba(45, 212, 191, 0.45), rgba(167, 139, 250, 0.35));
   border-radius: 999px;
 }
 *::-webkit-scrollbar-thumb:hover {
-  background: linear-gradient(180deg, rgba(99, 102, 241, 0.65), rgba(139, 92, 246, 0.65));
+  background: linear-gradient(180deg, rgba(45, 212, 191, 0.65), rgba(167, 139, 250, 0.5));
 }
 *::-webkit-scrollbar-corner {
   background: transparent;

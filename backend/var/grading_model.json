@@ -1,0 +1,7 @@
+{
+  "model_version": "v1-hybrid",
+  "borderline_low": 0.6,
+  "full_credit": 0.82,
+  "cross_encoder_enabled": false,
+  "cross_encoder_weight": 0.5
+}
